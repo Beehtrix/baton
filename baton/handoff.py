@@ -900,14 +900,44 @@ def _comment_author_body(comment):
     return None
 
 
-def _post_reason(env, reason, entry, *, kind, number, why, decision):
+MARKER_PREFIX = "<!-- baton-handoff reason="
+_MARKER_LINE = re.compile(re.escape(MARKER_PREFIX) + r"(?P<reason>[a-z_]+)(?: head=(?P<head>[0-9a-f]{40}))? -->")
+
+
+def marker_line(reason, head=""):
+    """The first line of a hand-off comment; HEAD is the 40-hex head the PR was handed off at, if any."""
+    return f"{MARKER_PREFIX}{reason}{f' head={head}' if head else ''} -->"
+
+
+@dataclass(frozen=True)
+class HandedOff:
+    reason: str
+    head: str   # "" when the marker carries no head
+
+
+def handed_off_marker(comments, owner):
+    """The reason and head of the latest hand-off marker in COMMENTS written by OWNER (the runner's
+    login), or None. Only an exact first line counts; a defanged marker never matches (ADR 0045)."""
+    found = None
+    for comment in comments:
+        fields = _comment_author_body({"user": comment.get("user") or comment.get("author"),
+                                       "body": comment.get("body")})
+        if fields is None or fields[0] != owner:
+            continue
+        match = _MARKER_LINE.fullmatch(fields[1].split("\n", 1)[0])
+        if match:
+            found = HandedOff(match["reason"], match["head"] or "")
+    return found
+
+
+def _post_reason(env, reason, entry, *, kind, number, why, decision, head=""):
     """Comment why NUMBER is handed to the owner (#391). Never blocks the handoff. True when the comment
     is up (or was already the last one), False when it could not be read or posted."""
     parts = [f"Handed to the owner: `{reason}` (category {entry.category}).", _sanitize(env, why)]
     if decision:
         parts.append(_sanitize(env, advisor.handoff_note(decision)))
     parts.append(f"Next: {_owner_action(env, reason, kind, number)}")
-    body = "\n\n".join([f"<!-- baton-handoff reason={reason} -->\n{parts[0]}", *filter(None, parts[1:])])
+    body = "\n\n".join([f"{marker_line(reason, head)}\n{parts[0]}", *filter(None, parts[1:])])
     history, result = _comment_history(env, number)
     if history is None:
         notify.log(f"#{number}: could not read the comments, so no hand-off comment was posted{pr_helpers.why(result)}")
@@ -947,13 +977,13 @@ def _post_reason(env, reason, entry, *, kind, number, why, decision):
 
 
 def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, item, episode,
-            after_labels, decision=None, before_labels=None, required=False):
+            after_labels, decision=None, before_labels=None, required=False, head=""):
     """The one terminal handoff: outcomes, labels, telemetry, notify, log. REQUIRED posts the
     one-way-door comment before a caller's before_labels callback. A failed post is logged and
     the hand-off still completes: a one-way door reaches the owner either way."""
     if required:
         _post_reason(env, reason, entry, kind=kind, number=number,
-                     why=text() if callable(text) else text, decision=decision)
+                     why=text() if callable(text) else text, decision=decision, head=head)
     def clear_handoff_episode():
         clear_episode(env, episode, item or number)
         recovery.clear_episode(env, episode)
@@ -977,7 +1007,7 @@ def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, ite
         before_labels()
     elif not required:
         _post_reason(env, reason, entry, kind=kind, number=number, why=text() if callable(text) else text,
-                     decision=decision)
+                     decision=decision, head=head)
     result = label_ready(env, kind, number, remove=remove)
     if finishing_spec_review and result.returncode == 0:
         clear_handoff_episode()
@@ -1162,7 +1192,7 @@ def run_restore_failed(env, failure, *, kind, number, hooks, episode=""):
 def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item="", episode="",
             snapshot="", revalidate=None, after_labels=None, observed_actions=None,
             transient=False, continuation=None, resume=False, fallback=False, before_labels=None, grant_round="",
-            fields=None, loop_facts=False, facts=""):
+            fields=None, loop_facts=False, facts="", head=""):
     """Validate REASON, apply its rule or advisor action, and on handoff run labels/telemetry/notify.
 
     KIND is "pr" or "issue". REMOVE is labels to drop before adding ready-for-human. AFTER_LABELS
@@ -1175,7 +1205,8 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
     which runs there instead.
     GRANT_ROUND names the completed round at a round limit: it never gets a second grant (ADR 0014).
     FIELDS are extra keys for the advisor's decision record. FACTS is a runner-facts line the advisor
-    keeps in its decision and the handoff note repeats after its reason (#725).
+    keeps in its decision and the handoff note repeats after its reason (#725). HEAD is the head the PR
+    was approved at; the hand-off comment's marker records it (#874).
     Raises UnknownReason before any side effect when REASON is not in the table.
     """
     entry = REASONS.get(reason)
@@ -1197,7 +1228,7 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
                              f"Options: {', '.join(options)}.")
         return _finish(env, reason, entry, kind=kind, number=number, title=title, text=asked, hooks=hooks,
                        remove=remove, item=item, episode=episode, after_labels=after_labels,
-                       decision=decision, before_labels=before_labels, required=bool(door))
+                       decision=decision, before_labels=before_labels, required=bool(door), head=head)
 
     if reason in RETRY_REASONS:
         # The ADR merge replays a transport failure, then hands off with its usual observation (#151).

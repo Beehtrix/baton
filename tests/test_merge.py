@@ -1346,6 +1346,27 @@ def test_an_unreadable_file_list_is_not_merged(run):
     assert not run.merged() and "could not be read" in run.texts["PR #335 review and CI passed"]
 
 
+def first_comment_line(run):
+    [comment] = run.gh.pr["comments"]
+    return comment["body"].split("\n")[0]
+
+
+def test_the_owner_review_paths_handoff_records_the_approved_head(run):
+    run.gh.set(files_api=[{"filename": "bin/guard.sh"}])
+    merger = run.merger(OWNER_REVIEW_PATHS="bin/guard.sh")
+    merger.approved_head = OLD
+    merger.merge_or_handoff(str(run.wt), None)
+    assert first_comment_line(run) == f"<!-- baton-handoff reason=owner_review_paths head={OLD} -->"
+
+
+def test_another_handoff_in_the_merge_flow_has_no_head(run):
+    run.greens = [False, False]
+    merger = run.merger()
+    merger.approved_head = OLD
+    merger.merge_or_handoff(str(run.wt), None)
+    assert first_comment_line(run) == "<!-- baton-handoff reason=ci_before_merge_not_green -->"
+
+
 def test_without_owner_review_paths_the_file_list_is_not_read(run):
     run.go()
     assert run.merged()

@@ -786,7 +786,7 @@ class Merger:
             what = ("the changed files could not be read" if touched is None
                     else "it touches owner-review paths: " + ", ".join(touched))
             self.handoff("owner_review_paths", f"PR #{pr} review and CI passed",
-                         f"Not auto-merged: {what}. Ready for you. {url}")
+                         f"Not auto-merged: {what}. Ready for you. {url}", head=self.approved_head)
             return
         body, left, plan = None, None, None
 

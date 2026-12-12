@@ -10,7 +10,7 @@ import pytest
 from baton import agents, session, checkpoint, conflict_fix, dispatch, fix, merge, review, tick, vendors
 from baton.common import Deferred, MAINTENANCE_PREFIX, PushResult
 from conftest import fake_agent_run, sh
-from test_merge import CLEAN, PR as MERGE_PR, run  # noqa: F401 (fixture)
+from test_merge import CLEAN, first_comment_line, PR as MERGE_PR, run  # noqa: F401 (fixture)
 from test_review import DEFERRED, PR as LOOP_PR, REAL_MERGE, loop  # noqa: F401 (fixture)
 
 BRANCH = "cursor/issue-297"
@@ -265,6 +265,7 @@ def test_a_resolution_touching_an_owner_path_is_never_pushed(dirty, glob, edits)
     assert_handed_off_without_push(dirty, "owner_review_paths")
     assert dirty.handoffs[0][2] == {} and glob in dirty.handoffs[0][1]
     assert dirty.events_of()[0]["--verdict"] == "owner_path"
+    assert first_comment_line(dirty) == "<!-- baton-handoff reason=owner_review_paths -->"
 
 
 @pytest.mark.parametrize("name", ["protected\n", pytest.param("protected\udcff", marks=NON_UTF8_FS)])

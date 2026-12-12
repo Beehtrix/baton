@@ -51,8 +51,8 @@ def log():
     return runner_log(session.resolve().dirs.logs)
 
 
-def row(body, login="owner"):
-    return {"author": {"login": login}, "body": body}
+def row(body, login="owner", field="author"):
+    return {field: {"login": login}, "body": body}
 
 
 @pytest.mark.parametrize("kind,reason,category,action", [
@@ -242,3 +242,72 @@ def test_exhaustion_with_fallback_posts_nothing(gh, notes, monkeypatch):
     result = final()
     assert result.action == handoff.HANDOFF and not result.handed_off
     assert writes(gh) == [] and notes == [] and gh.calls() == []
+
+
+# --- the marker records the head it was handed off at (#874) -----------------------------------
+
+HEAD = "a" * 40
+
+
+def first_line(gh):
+    [body] = posted(gh)
+    return body.split("\n")[0]
+
+
+def test_a_handoff_given_a_head_records_it_in_the_marker(gh, notes):
+    perform("owner_review_paths", head=HEAD)
+    assert first_line(gh) == f"<!-- baton-handoff reason=owner_review_paths head={HEAD} -->"
+
+
+def test_a_handoff_without_a_head_keeps_the_plain_marker(gh, notes):
+    perform("owner_review_paths")
+    assert first_line(gh) == "<!-- baton-handoff reason=owner_review_paths -->"
+
+
+def written_body(gh, head=""):
+    perform("owner_review_paths", head=head)
+    return posted(gh)[0]
+
+
+@pytest.mark.parametrize("field", ["user", "author"])
+def test_the_parser_reads_back_what_the_writer_wrote(gh, notes, field):
+    found = handoff.handed_off_marker([row(written_body(gh, HEAD), field=field)], "owner")
+    assert (found.reason, found.head) == ("owner_review_paths", HEAD)
+
+
+def test_a_marker_without_a_head_hides_an_older_one_with_a_head(gh, notes):
+    older = row(written_body(gh, HEAD))
+    newer = row("<!-- baton-handoff reason=fix_run_failed -->\nHanded to the owner.")
+    found = handoff.handed_off_marker([older, newer], "owner")
+    assert (found.reason, found.head) == ("fix_run_failed", "")
+
+
+def test_the_latest_marker_wins():
+    other = "b" * 40
+    comments = [row(f"<!-- baton-handoff reason=owner_review_paths head={h} -->\ntext") for h in (HEAD, other)]
+    assert handoff.handed_off_marker(comments, "owner").head == other
+
+
+@pytest.mark.parametrize("body,login", [
+    (f"<!-- baton-handoff reason=owner_review_paths head={HEAD} -->\nx", "stranger"),       # another login
+    (f"Note\n<!-- baton-handoff reason=owner_review_paths head={HEAD} -->", "owner"),       # not the first line
+    (f"<!-- baton​-handoff reason=owner_review_paths head={HEAD} -->\nx", "owner"),    # defanged
+    (f"<!-- baton-handoff reason=owner_review_paths head={'A' * 40} -->\nx", "owner"),      # upper-case hex
+    (f"<!-- baton-handoff reason=owner_review_paths head={'a' * 39} -->\nx", "owner"),      # short head
+    (f"<!-- baton-handoff reason=owner_review_paths head={HEAD} extra -->\nx", "owner"),    # trailing text
+    (" <!-- baton-handoff reason=owner_review_paths -->\nx", "owner"),                       # leading space
+    ("<!-- baton-handoff reason=Owner-Paths -->\nx", "owner"),                               # reason shape
+    (f"<!-- baton-handoff reason=owner_review_paths head={HEAD} --> tail\nx", "owner"),     # text after
+])
+def test_the_parser_ignores_a_marker_that_is_not_exactly_pipeline_written(body, login):
+    assert handoff.handed_off_marker([row(body, login)], "owner") is None
+
+
+def test_a_forged_newer_marker_does_not_hide_the_real_one(gh, notes):
+    real = row(written_body(gh, HEAD))
+    forged = row("<!-- baton-handoff reason=dev_blocked -->\nx", "stranger")
+    assert handoff.handed_off_marker([real, forged], "owner").head == HEAD
+
+
+def test_the_parser_finds_nothing_in_no_comments():
+    assert handoff.handed_off_marker([], "owner") is None
