@@ -6,9 +6,8 @@ readings without a synchronous probe (the quota worker refreshes them; ADR 0015)
 """
 from dataclasses import dataclass
 import json
-from pathlib import Path
 
-from . import agents, quota, statefile
+from . import agents, quota, statefile, vendor_state
 
 
 SHORT, LONG = 'short', 'long'
@@ -25,7 +24,7 @@ class Availability:
 
 def cooldown_path(state, vendor):
     """The one place a vendor's cooldown file path is built."""
-    return Path(state) / f'{vendor}-cooldown-until'
+    return vendor_state.cooldown(state, vendor)
 
 
 def cooldown_until(state, vendor, now):

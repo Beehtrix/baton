@@ -7,7 +7,7 @@ Quota probes exclude each other, and nothing else, on `quota-probes/<vendor>.loc
 """
 from contextlib import contextmanager
 import fcntl
-from pathlib import Path
+from . import vendor_state
 
 
 def _open(path):
@@ -16,7 +16,7 @@ def _open(path):
 
 
 def _marker(state, vendor):
-    return Path(state) / 'vendor-leases' / vendor
+    return vendor_state.lease(state, vendor)
 
 
 @contextmanager
@@ -42,7 +42,7 @@ def busy(state, vendor):
 @contextmanager
 def probing(state, vendor):
     """Yield whether this caller holds VENDOR's probe lock; never waits."""
-    with _open(Path(state) / 'quota-probes' / f'{vendor}.lock') as file:
+    with _open(vendor_state.probe_lock(state, vendor)) as file:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

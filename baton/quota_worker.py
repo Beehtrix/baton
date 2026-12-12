@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import agents, notify, quota, session, settle, vendor_policy
+from . import agents, notify, quota, session, settle, vendor_policy, vendor_state
 from .config import ConfigError, default_config_path, load
 
 
@@ -21,7 +21,7 @@ def run(config):
     token = session.bind(session.create(config, repo=config.repos[0]))
     try:
         for vendor in dict.fromkeys((*settings.vendor_pool, *settings.vendor_extra)):
-            path = state / 'quota-probes' / f'{vendor}.json'
+            path = vendor_state.probe_result(state, vendor)
 
             by_api = agents.ADAPTERS[vendor].QUOTA_SOURCE == 'api'
             # The cooldown epoch a probe was allowed under; set by needed() only for a quota cooldown.
