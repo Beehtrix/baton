@@ -4,6 +4,7 @@ import ast
 from pathlib import Path
 
 import baton
+from guard_scan import python_sources, walk_in_context
 from baton.common import defang_markers, has_result_line, outcome_line
 from test_agents import claude_stream, env  # noqa: F401  (fixture)
 
@@ -14,8 +15,7 @@ PACKAGE = Path(baton.__file__).parent
 def strip_marker_calls(package):
     """(file, line, enclosing function) of every call of `strip_markers` under PACKAGE, aliases included."""
     found = []
-    for path in sorted(package.rglob("*.py")):
-        tree = ast.parse(path.read_text(), str(path))
+    for name, tree in python_sources(package):
         names, modules = set(), set()
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
@@ -27,21 +27,15 @@ def strip_marker_calls(package):
             elif isinstance(node, ast.Import):
                 modules.update(alias.asname for alias in node.names if alias.asname and alias.name.endswith("common"))
         modules.add("common")
-
-        def walk(node, function):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                function = node.name
+        for node, function, _ in walk_in_context(tree):
             if isinstance(node, ast.Call):
                 f = node.func
                 if isinstance(f, ast.Name) and f.id in names | {"strip_markers"}:
-                    found.append((path.relative_to(package).as_posix(), node.lineno, function))
+                    found.append((name, node.lineno, function))
                 elif isinstance(f, ast.Attribute) and f.attr == "strip_markers" and (
                         isinstance(f.value, ast.Name) and f.value.id in modules
                         or isinstance(f.value, ast.Attribute) and f.value.attr == "common"):
-                    found.append((path.relative_to(package).as_posix(), node.lineno, function))
-            for child in ast.iter_child_nodes(node):
-                walk(child, function)
-        walk(tree, "")
+                    found.append((name, node.lineno, function))
     return found
 
 

@@ -21,7 +21,7 @@ from pathlib import Path
 import re
 import shutil
 
-from . import runner_log
+from . import runner_log, vendor_state
 
 DAILY_KEEP_DAYS = 90
 COMPRESS_AFTER_DAYS = 7
@@ -230,7 +230,7 @@ def sweep(logs, state, retention, now):
                 run = runs[key]
                 if run.probe:
                     if run.probe not in probes:
-                        probes[run.probe] = _held_free(state / "quota-probes" / f"{run.probe}.lock", stack)
+                        probes[run.probe] = _held_free(vendor_state.probe_lock(state, run.probe), stack)
                     if not probes[run.probe]:
                         continue
                 if clock - run.newest() < GRACE_SECONDS:
