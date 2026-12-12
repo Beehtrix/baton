@@ -480,7 +480,7 @@ def _flaky_edits(monkeypatch, fail_until=1_060):
                      lambda args: args[:2] == ("pr", "edit") and "--body-file" in args, fail_until)
 
 
-_TASK_REPLY = {"reply": "TASK: partial\nRESULT: fixed", "file": "## Must fix\nnone\n\nRESULT: fixed\n"}
+_TASK_REPLY = {"reply": "TASK: complete\nRESULT: fixed", "file": "## Must fix\nnone\n\nRESULT: fixed\n"}
 
 
 # --- a fix reply that quotes a runner marker (#671) -----------------------------------------

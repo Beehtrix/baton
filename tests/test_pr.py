@@ -558,3 +558,23 @@ def test_prepare_ignores_a_quoted_marker_naming_another_completion(text, require
 def test_prepare_still_rejects_an_invalid_relation(text, required):
     with pytest.raises(ValueError):
         pr_contract.prepare(text, "5", required)
+
+
+# --- pr_contract.partial_task: a body plus its head branch (ADR 0043) ---------------------
+
+@pytest.mark.parametrize("body, branch, partial", [
+    (f"{header(5, 'partial')}\n\nRefs #5\n", "feature/x", True),
+    (f"{header(5, 'complete')}\n\nCloses #5\n", "feature/x", False),
+    ("Refs #5\n\nProse.\n", "agent/issue-5", True),
+    ("Closes #5\n\nProse.\n", "agent/issue-5", False),
+    ("Refs #5\n\nProse.\n", "owner-branch", False),
+    ("No relation at all.\n", "owner-branch", False),
+    (f"{header(5, 'partial')}\n\nRefs #5\n", "agent/issue-6", False),   # a disagreeing marker is no task PR
+])
+def test_partial_task_reads_the_body_with_its_head_branch(body, branch, partial):
+    assert pr_contract.partial_task(body, branch) is partial
+
+
+def test_the_historical_parser_still_reads_an_owner_refs_branch_as_partial():
+    assert pr_contract.relation({"body": "Refs #5\n", "headRefName": "owner-branch"}) == ("5", "partial")
+    assert pr_contract.relation({"body": f"{header(5, 'partial')}\n", "headRefName": "x"}) == ("5", "partial")

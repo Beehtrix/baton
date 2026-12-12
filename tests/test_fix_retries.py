@@ -313,7 +313,7 @@ def test_a_verification_retry_after_deferral_uses_the_saved_budget(advised_fix, 
 def test_a_landed_task_write_keeps_the_granted_verification_budget(advised_fix, monkeypatch):
     from baton.common import Deferred
 
-    advised_fix.fake_gh.set(body=COMPLETE)
+    advised_fix.fake_gh.set(body=BODY)
     advised_fix.verify_script("lint broke", "lint broke", "lint broke", "pass")
     advised_fix.advice = [{"action": "retry_step", "reason": "transient verification",
                            "evidence": ["Decision point: fix_verify_failed"]}]
@@ -329,7 +329,7 @@ def test_a_landed_task_write_keeps_the_granted_verification_budget(advised_fix, 
 
     monkeypatch.setattr(fix.Runner, "verify", defer_once)
     assert advised_fix.fix()["rc"] == 75
-    assert "completion=partial" in advised_fix.body() and advised_fix.pushed_new
+    assert "completion=complete" in advised_fix.body() and advised_fix.pushed_new
     # The review loop resumes pending metadata without fetching the worker's original prompt.
     assert advised_fix.fix(feedback="")["rc"] == 0 and advised_fix.pushed()
     assert budgets == [None, 0, 0]

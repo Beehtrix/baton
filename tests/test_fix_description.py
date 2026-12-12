@@ -10,7 +10,7 @@ import pytest
 from conftest import assert_one_header_and_defanged_quote, quoted_request
 from baton import fix
 from test_fix import (  # noqa: F401  (fixtures)
-    BODY, CHECKED, COMPLETE, PR, _flaky_edits, _replay_when_due, advance_main, assert_writer_base, env_ctx,
+    BODY, CHECKED, COMPLETE, PR, _flaky_edits, _replay_when_due, advance_main, assert_writer_base, body_edits, env_ctx,
     fix_worktree, grok_plan, run, scratch_file, section, sh,
 )
 
@@ -145,7 +145,7 @@ def test_a_grok_task_change_that_is_unusable_is_invalid(run, monkeypatch):
 
 
 @pytest.mark.parametrize("fixer", ["grok", "codex"])
-def test_retargeting_a_copied_body_preserves_checks_without_a_recheck(run, gh, fixer):
+def test_a_copied_body_with_task_partial_on_a_complete_pr_is_refused(run, gh, fixer):
     initial = COMPLETE.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
     gh.set(body=initial)
     reply = "TASK: partial\nRESULT: fixed\n"
@@ -154,14 +154,16 @@ def test_retargeting_a_copied_body_preserves_checks_without_a_recheck(run, gh, f
     else:
         run.agent({"reply": reply, "file": reply, "description": initial, "commit": False})
 
-    assert run.fix(fixer)["rc"] == 0 and not run.labelled() and not run.pushed_new
-    assert run.body() == initial.replace("completion=complete", "completion=partial").replace("Closes #419", "Refs #419")
+    # Nothing else changed, so the refused write ends as fix_no_commit.
+    assert run.fix(fixer)["rc"] == 1 and run.labelled() and not run.pushed_new
+    assert run.body() == initial
+    assert not [c for c in gh.calls() if c[:2] == ["pr", "edit"] and "--body-file" in c]
 
 
 @pytest.mark.parametrize("fixer", ["grok", "codex"])
 @pytest.mark.parametrize("body_says", ["partial", "complete"])
-def test_task_partial_accepts_a_matching_or_copied_body_and_pushes(run, gh, fixer, body_says):
-    # Acceptance 1: live complete + TASK: partial; body may already say partial or still say complete.
+def test_task_partial_on_a_complete_pr_is_refused_but_the_commit_pushes(run, gh, fixer, body_says):
+    # A fix never turns Closes #N into Refs #N, whichever completion the prose states.
     gh.set(body=COMPLETE, headRefName="cursor/issue-419")
     gh.fail("relation-after-body-edit")
     text = ("Task completion: partial\n\n## What changed\nFixed all items.\n\n## Checks to verify\nnone\n"
@@ -173,8 +175,9 @@ def test_task_partial_accepts_a_matching_or_copied_body_and_pushes(run, gh, fixe
     else:
         run.agent({**CHECKED, "description": text, "reply": "Adopted.\nTASK: partial\nRESULT: fixed\n"})
     assert run.fix(fixer)["rc"] == 0 and run.pushed() and not run.labelled()
-    assert "completion=partial" in run.body() and "Refs #419" in run.body()
-    assert "Fixed all items." in run.body() and "Closes #419" not in run.body()
+    assert "completion=complete" in run.body() and "Closes #419" in run.body()
+    assert "Fixed all items." not in run.body() and "completion=partial" not in run.body()
+    assert any("description request not applied" in line for line in run.runner_log())
 
 
 @pytest.mark.parametrize("fixer", ["grok", "codex"])
@@ -199,7 +202,7 @@ def test_a_rejected_request_reports_the_exact_reason(run, gh, fixer, directory, 
         comment.split("\n", 1)[-1] for comment in run.comments()
     ]
     if directory:
-        assert "completion=partial" in run.body() and "Refs #419" in run.body()
+        assert "completion=complete" in run.body() and "Closes #419" in run.body()
         assert run.requests and not any(path.exists() for path in run.requests)
 
 
@@ -224,7 +227,7 @@ def test_a_rejected_body_never_reaches_the_pr(run, gh, fixer, reply, description
 
 
 @pytest.mark.parametrize("fixer", ["grok", "codex"])
-def test_a_rejected_body_with_task_partial_still_pushes_and_retargets(run, gh, monkeypatch, fixer):
+def test_a_rejected_body_with_task_partial_still_pushes_without_retargeting(run, gh, monkeypatch, fixer):
     # Acceptance 3: rejected description, valid TASK: partial → push, Refs, shared handoff with reason.
     gh.set(body=COMPLETE, headRefName="cursor/issue-419")
     bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
@@ -246,7 +249,7 @@ def test_a_rejected_body_with_task_partial_still_pushes_and_retargets(run, gh, m
     assert label_heads == []
     assert run.push_attempts() == ["push"]
     assert "Nope." not in run.body() and "Disabled buttons." in run.body()
-    assert "completion=partial" in run.body() and "Refs #419" in run.body()
+    assert "completion=complete" in run.body() and "Closes #419" in run.body()
     assert any("description request not applied" in line and "conflicting" in line
                for line in run.runner_log())
 
@@ -318,10 +321,10 @@ def test_an_identical_body_with_no_commit_hands_off(run, gh, fixer):
 @pytest.mark.parametrize("fixer", ["grok", "codex"])
 @pytest.mark.parametrize("progress", ["task", "checks"])
 def test_a_rejected_body_with_other_progress_continues_without_push(run, gh, fixer, progress):
-    gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    gh.set(body=BODY if progress == "task" else COMPLETE, headRefName="cursor/issue-419")
     bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
     if progress == "task":
-        reply = "TASK: partial\nRESULT: fixed"
+        reply = "TASK: complete\nRESULT: fixed"
         file = "## Must fix\n1. adopted\n\nRESULT: fixed\n"
     else:
         reply = "## Checks to verify\n- /billing: badge\n\nRESULT: fixed"
@@ -335,7 +338,7 @@ def test_a_rejected_body_with_other_progress_continues_without_push(run, gh, fix
     assert run.push_attempts() == []
     assert "Nope." not in run.body()
     if progress == "task":
-        assert "completion=partial" in run.body() and "Refs #419" in run.body()
+        assert "completion=complete" in run.body() and "Closes #419" in run.body()
     else:
         assert section(run.body(), "Checks to verify") == "- /billing: badge"
     assert any("description request not applied" in line for line in run.runner_log())
@@ -377,25 +380,25 @@ def test_grok_verify_failure_beats_a_description_handoff(run, gh):
 def test_grok_defers_body_and_task_then_resumes_without_an_agent(run, monkeypatch):
     # Acceptance 4: matching partial body + TASK on live complete; GitHub edit fails, then resumes.
     clock, _ = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE, headRefName="cursor/issue-419")
-    text = "Task completion: partial\n\n## What changed\nFixed all items.\n\n## Checks to verify\nnone\n"
-    run.agent(grok_plan("## Checks to verify\nnone\n\nTASK: partial\nRESULT: fixed", request=text))
+    run.fake_gh.set(body=BODY, headRefName="cursor/issue-419")
+    text = "Task completion: complete\n\n## What changed\nFixed all items.\n\n## Checks to verify\nnone\n"
+    run.agent(grok_plan("## Checks to verify\nnone\n\nTASK: complete\nRESULT: fixed", request=text))
     assert run.fix("grok")["rc"] == 75 and len(run.agent_calls) == 1 and not run.labelled()
-    assert run.body() == COMPLETE
+    assert run.body() == BODY
     clock["now"] = 1_060
     assert run.fix("grok")["rc"] == 0 and len(run.agent_calls) == 1 and run.pushed()
-    assert "completion=partial" in run.body() and "Refs #419" in run.body()
+    assert "completion=complete" in run.body() and "Closes #419" in run.body()
     assert "Fixed all items." in run.body()
 
 
 def test_a_lost_task_write_response_is_recognized_without_a_second_write(run, gh):
     """A TASK: edit that landed before its answer was lost counts as success (#151)."""
-    initial = COMPLETE.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
+    initial = BODY.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
     gh.set(body=initial, headRefName="cursor/issue-419")
-    run.agent(grok_plan("Agreed.\nTASK: partial\nRESULT: fixed", commit=False))
+    run.agent(grok_plan("Agreed.\nTASK: complete\nRESULT: fixed", commit=False))
     gh.fail("edit")
     assert run.fix("grok")["rc"] == 0 and len(run.agent_calls) == 1 and not run.labelled()
-    assert "completion=partial" in run.body() and "Refs #419" in run.body()
+    assert "completion=complete" in run.body() and "Closes #419" in run.body()
     assert section(run.body(), "Checks to verify") == "- /billing: badge"
     assert len([c for c in gh.calls() if c[:2] == ["pr", "edit"] and "--body-file" in c]) == 1
 
@@ -405,23 +408,23 @@ def test_a_transient_task_write_defers_then_recovers_without_a_second_worker(run
     from baton import handoff, session
 
     clock, edits = _flaky_edits(monkeypatch)
-    initial = COMPLETE.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
+    initial = BODY.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
     run.fake_gh.set(body=initial, headRefName="cursor/issue-419")
-    run.agent(grok_plan("Agreed.\nTASK: partial\nRESULT: fixed", commit=False))
+    run.agent(grok_plan("Agreed.\nTASK: complete\nRESULT: fixed", commit=False))
     assert run.fix("grok")["rc"] == 75 and len(run.agent_calls) == 1 and not run.labelled()
     env = session.resolve()
     saved = handoff.load_retry(env, "419", "fix_task_write_failed", str(PR))
-    assert saved["attempts"] == 0 and saved["continuation"]["want"] == "partial"
+    assert saved["attempts"] == 0 and saved["continuation"]["want"] == "complete"
     _replay_when_due(run, clock, edits)
-    assert "completion=partial" in run.body() and section(run.body(), "Checks to verify") == "- /billing: badge"
+    assert "completion=complete" in run.body() and section(run.body(), "Checks to verify") == "- /billing: badge"
     assert 1_000 in edits and 1_060 in edits
     assert handoff.load_retry(env, "419", "fix_task_write_failed", str(PR)) is None
 
 
 def test_a_permanent_task_write_failure_hands_off_without_a_deferral(run, gh):
-    initial = COMPLETE.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
+    initial = BODY.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
     gh.set(body=initial, headRefName="cursor/issue-419")
-    run.agent(grok_plan("Agreed.\nTASK: partial\nRESULT: fixed", commit=False))
+    run.agent(grok_plan("Agreed.\nTASK: complete\nRESULT: fixed", commit=False))
     gh.fail("edit-before-write")
     assert run.fix("grok")["rc"] == 1 and run.labelled() and len(run.agent_calls) == 1
     assert run.body() == initial
@@ -449,9 +452,9 @@ def test_a_deferred_task_change_preserves_the_owners_issue_correction(run, monke
     monkeypatch.setattr(handoff, "clock", lambda: clock["now"])
     monkeypatch.setattr(fix.pr_helpers, "sleep", lambda *_: None)
     call = fix.pr_helpers.call
-    run.fake_gh.set(body=COMPLETE, headRefName="owner-branch")
-    request = None if request_kind == "task-only" else COMPLETE.replace("issue=419", "issue=999")
-    reply = "## Checks to verify\nnone\n\nTASK: partial\nRESULT: fixed"
+    run.fake_gh.set(body=BODY, headRefName="owner-branch")
+    request = None if request_kind == "task-only" else BODY.replace("issue=419", "issue=999")
+    reply = "## Checks to verify\nnone\n\nTASK: complete\nRESULT: fixed"
     run.agent(grok_plan(reply, request=request, commit=False))
 
     def flaky(*args, input=None, limit=None):
@@ -462,7 +465,7 @@ def test_a_deferred_task_change_preserves_the_owners_issue_correction(run, monke
     monkeypatch.setattr(fix.pr_helpers, "call", flaky)
     assert run.fix("grok")["rc"] == 75
 
-    corrected = COMPLETE.replace("419", "420").replace("## Checks to verify\nnone", "## Checks to verify\n- Owner check")
+    corrected = BODY.replace("419", "420").replace("## Checks to verify\nnone", "## Checks to verify\n- Owner check")
     run.fake_gh.set(body=corrected)
     clock["now"] = 1_060
     assert run.fix("grok")["rc"] == 1 and run.labelled()
@@ -491,24 +494,24 @@ def test_grok_does_not_resume_a_run_interrupted_before_checks_are_saved(run, gh,
 
 def test_grok_applies_task_after_a_rejected_body_when_the_write_lands(run, gh):
     """Invalid description is discarded; a lost TASK: response still counts as success (#151)."""
-    gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    gh.set(body=BODY, headRefName="cursor/issue-419")
     bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
-    run.agent(grok_plan("TASK: partial\nRESULT: fixed", request=bad, commit=False))
+    run.agent(grok_plan("TASK: complete\nRESULT: fixed", request=bad, commit=False))
     gh.fail("edit")
     assert run.fix("grok")["rc"] == 0 and len(run.agent_calls) == 1 and not run.labelled()
-    assert "Nope." not in run.body() and "completion=partial" in run.body() and "Refs #419" in run.body()
+    assert "Nope." not in run.body() and "completion=complete" in run.body() and "Closes #419" in run.body()
     assert any("description request not applied" in line for line in run.runner_log())
 
 
 def test_grok_lost_body_response_still_counts_on_resume(run, gh):
     # Lost success response: fake gh writes then fails; look-before-decide finishes without a wait.
-    gh.set(body=COMPLETE, headRefName="cursor/issue-419")
-    text = COMPLETE.replace("Disabled buttons.", "Fixed all items.")
-    run.agent(grok_plan("## Checks to verify\nnone\n\nTASK: partial\nRESULT: fixed",
+    gh.set(body=BODY, headRefName="cursor/issue-419")
+    text = BODY.replace("Disabled buttons.", "Fixed all items.")
+    run.agent(grok_plan("## Checks to verify\nnone\n\nTASK: complete\nRESULT: fixed",
                           request=text, commit=False))
     gh.fail("edit")
     assert run.fix("grok")["rc"] == 0 and len(run.agent_calls) == 1 and not run.labelled()
-    assert "Fixed all items." in run.body() and "completion=partial" in run.body()
+    assert "Fixed all items." in run.body() and "completion=complete" in run.body()
     assert len([c for c in gh.calls() if c[:2] == ["pr", "edit"] and "--body-file" in c]) == 1
 
 
@@ -548,3 +551,155 @@ def test_a_quota_pause_defers_with_the_vendor_and_reason(run):
     out = run.fix()
     assert (out["rc"], out["defer_vendor"], out["defer"]) == (75, "claude", "quota exhausted")
     assert not run.labelled()
+
+
+# --- a fix never publishes a body that would create a partial task PR (ADR 0043, #871) ---------------
+
+OWNER_BODY = "Refs #419\n\n## What changed\nOld text.\n\n## Checks to verify\nnone\n"
+OWNER_TEXT = "## What changed\nNew text.\n\n## Checks to verify\nnone\n"
+REVISED = "## What changed\nRevised.\n\n## Checks to verify\nnone\n"
+
+
+def saved_writes(run):
+    return sorted(path.name for path in (run.root / "state").glob("handoff-*-fix_*_write_failed.json"))
+
+
+def tamper(reason, **changes):
+    """Replace the saved write's binding, as an earlier release or a hand edit could have left it."""
+    from baton import handoff, session
+    env = session.resolve()
+    saved = handoff.load_retry(env, "419", reason, str(PR))
+    assert handoff.prepare_retry(env, "419", reason, str(PR), {**saved["continuation"], **changes})
+
+
+def partial_of(body):
+    from baton import pr_contract
+    return pr_contract.retarget(body, "419", "partial").rstrip("\n")
+
+
+@pytest.mark.parametrize("want", ["TASK: partial\n", ""])
+def test_a_refused_description_saves_no_retry_and_never_defers(run, gh, monkeypatch, want):
+    _flaky_edits(monkeypatch)
+    gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    text = "Task completion: partial\n\n## What changed\nFixed all items.\n\n## Checks to verify\nnone\n"
+    run.agent(grok_plan(f"## Checks to verify\nnone\n\n{want}RESULT: fixed", request=text))
+    assert run.fix("grok")["rc"] in (0, 1) and saved_writes(run) == []
+    assert run.body() == COMPLETE and body_edits(run) == 0
+
+
+def test_a_task_partial_on_a_complete_pr_posts_the_discard_comment_and_sends_nothing(run, gh):
+    gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    run.agent(grok_plan("TASK: partial\nRESULT: fixed", request="## What changed\nX.\n", commit=False))
+    assert run.fix("grok")["rc"] == 1 and run.labelled()   # nothing else changed: fix_no_commit
+    assert run.body() == COMPLETE and body_edits(run) == 0
+    assert any("baton-description-discarded by=grok" in c for c in run.comments())
+
+
+@pytest.mark.parametrize("reason", ["fix_description_write_failed", "fix_task_write_failed"])
+def test_a_resumed_unlanded_write_that_would_create_a_partial_task_pr_is_refused(run, gh, monkeypatch, reason):
+    clock, _ = _flaky_edits(monkeypatch)
+    gh.set(body=BODY, headRefName="cursor/issue-419")
+    if reason.startswith("fix_description"):
+        run.agent(grok_plan("## Checks to verify\nnone\n\nRESULT: fixed", request=REVISED, commit=False))
+    else:
+        run.agent(grok_plan("TASK: complete\nRESULT: fixed", commit=False))
+    assert run.fix("grok")["rc"] == 75 and saved_writes(run)
+    # The live PR is a complete task PR now; the saved write would turn it into a partial one.
+    gh.set(body=COMPLETE)
+    tamper(reason, starting=COMPLETE.rstrip("\n"), intended=partial_of(COMPLETE), want="partial",
+           original_completion="complete")
+    clock["now"] = 1_060
+    run.fix("grok")
+    assert body_edits(run) == 0 and run.body() == COMPLETE and saved_writes(run) == []
+
+
+def test_a_saved_partial_write_that_already_landed_is_not_resent_or_undone(run, gh, monkeypatch):
+    clock, _ = _flaky_edits(monkeypatch)
+    gh.set(body=BODY, headRefName="cursor/issue-419")
+    run.agent(grok_plan("## Checks to verify\nnone\n\nRESULT: fixed", request=REVISED, commit=False))
+    assert run.fix("grok")["rc"] == 75
+    landed = BODY.replace("Disabled buttons.", "Revised.")
+    gh.set(body=landed)
+    tamper("fix_description_write_failed", intended=landed.rstrip("\n"), want="partial", original_completion="partial")
+    clock["now"] = 1_060
+    assert run.fix("grok")["rc"] == 0
+    assert run.body() == landed and body_edits(run) == 0 and saved_writes(run) == []
+
+
+def test_a_saved_write_from_partial_to_a_complete_body_still_lands(run, gh, monkeypatch):
+    from baton import pr_contract
+    clock, _ = _flaky_edits(monkeypatch)
+    gh.set(body=BODY, headRefName="cursor/issue-419")
+    run.agent(grok_plan("## Checks to verify\nnone\n\nRESULT: fixed", request=REVISED, commit=False))
+    assert run.fix("grok")["rc"] == 75
+    revised = BODY.replace("Disabled buttons.", "Revised.")
+    tamper("fix_description_write_failed", intended=pr_contract.retarget(revised, "419", "complete").rstrip("\n"),
+           want="complete", original_completion="partial")
+    clock["now"] = 1_060
+    out = run.fix("grok")
+    assert out["rc"] == 0, "\n".join(run.runner_log())
+    assert "completion=complete" in run.body() and "Closes #419" in run.body() and "Revised." in run.body()
+
+
+@pytest.mark.parametrize("fixer", ["grok", "codex"])
+def test_a_description_edit_on_an_owner_refs_branch_carries_no_task_marker(run, gh, fixer):
+    from baton import pr_contract
+    gh.set(body=OWNER_BODY, headRefName="owner-branch")
+    run.agent(grok_plan("RESULT: fixed", request=OWNER_TEXT, commit=False) if fixer == "grok"
+              else {**CHECKED, "description": OWNER_TEXT, "reply": "RESULT: fixed\n", "commit": False})
+    assert run.fix(fixer)["rc"] == 0 and "New text." in run.body()
+    assert "baton-task" not in run.body() and run.body().startswith("Refs #419")
+    live = {"body": run.body(), "headRefName": "owner-branch"}
+    assert pr_contract.relation(live) == ("419", "partial") and not pr_contract.partial_task(run.body(), "owner-branch")
+
+
+def test_task_partial_on_an_owner_refs_branch_is_refused(run, gh):
+    gh.set(body=OWNER_BODY, headRefName="owner-branch")
+    run.agent(grok_plan("TASK: partial\nRESULT: fixed", request=OWNER_TEXT, commit=False))
+    run.fix("grok")
+    assert run.body() == OWNER_BODY and body_edits(run) == 0 and saved_writes(run) == []
+
+
+def test_a_complete_owner_description_edit_keeps_the_complete_marker(run, gh):
+    gh.set(body="Closes #419\n\n## What changed\nOld text.\n", headRefName="owner-branch")
+    run.agent(grok_plan("RESULT: fixed", request=OWNER_TEXT, commit=False))
+    assert run.fix("grok")["rc"] == 0
+    assert "completion=complete" in run.body() and "Closes #419" in run.body() and "New text." in run.body()
+
+
+def test_task_partial_without_a_description_request_on_a_complete_pr_changes_nothing(run, gh):
+    gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    run.agent(grok_plan("TASK: partial\nRESULT: fixed", commit=False))
+    assert run.fix("grok")["rc"] == 1 and run.labelled()   # fix_no_commit
+    assert run.body() == COMPLETE and body_edits(run) == 0 and saved_writes(run) == []
+
+
+def test_a_saved_task_partial_on_a_complete_pr_with_no_request_resumes_to_fix_no_commit(run, gh):
+    gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    state = run.root / "state"
+    (state / f"grok-fix-task-{PR}").write_text("partial\n\n\n")   # saved want=partial, no description request
+    (state / f"grok-fix-base-{PR}").write_text(run.remote_head() + "\n")
+    assert run.fix("grok")["rc"] == 1 and run.labelled() and not run.agent_calls   # fix_no_commit, no fresh reply
+    assert run.body() == COMPLETE and body_edits(run) == 0 and saved_writes(run) == []
+
+
+def test_a_checks_refresh_that_would_make_a_markerless_complete_pr_partial_is_refused(run, gh):
+    gh.set(body="Closes #419\n\n## What changed\nOld.\n\n## Checks to verify\nnone\n", headRefName="cursor/issue-419")
+    run.agent({"file": "## Must fix\n1. adopted\n\n## Checks to verify\nRefs #419\n\nRESULT: fixed\n"})
+    assert run.fix()["rc"] == 0
+    assert "Refs #419" not in run.body() and body_edits(run) == 0 and saved_writes(run) == []
+
+
+def test_task_complete_on_an_owner_refs_branch_closes_the_issue(run, gh):
+    gh.set(body=OWNER_BODY, headRefName="owner-branch")
+    run.agent(grok_plan("TASK: complete\nRESULT: fixed", request=OWNER_TEXT, commit=False))
+    assert run.fix("grok")["rc"] == 0
+    assert "completion=complete" in run.body() and "Closes #419" in run.body() and "New text." in run.body()
+
+
+@pytest.mark.parametrize("task", ["", "TASK: partial\n"])
+def test_a_text_edit_on_a_live_partial_task_pr_keeps_it_partial(run, gh, task):
+    gh.set(body=BODY, headRefName="cursor/issue-419")
+    run.agent(grok_plan(f"{task}RESULT: fixed", request=REVISED))
+    assert run.fix("grok")["rc"] == 0
+    assert "Revised." in run.body() and "completion=partial" in run.body() and "Refs #419" in run.body()

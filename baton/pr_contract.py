@@ -40,6 +40,29 @@ def relation(pr):
     return issue, completion_evidence(body, issue) or "partial"
 
 
+def task_pr(body, branch):
+    """Whether a PR with BODY on head branch BRANCH is tied to an issue through the task contract:
+    a `baton-task` marker or an `agent/issue-N` style branch."""
+    return bool(MARKER.search(body or "") or names.BRANCH_RE.fullmatch(branch or ""))
+
+
+def partial_task(body, branch):
+    """Whether BODY, on head branch BRANCH, is a partial task PR: tied to an issue through the task
+    contract (a `baton-task` marker or an `agent/issue-N` style branch) with relation `partial`.
+    An owner branch whose body only says `Refs #N` is no task PR."""
+    if not task_pr(body, branch):
+        return False
+    try:
+        return relation({"body": body, "headRefName": branch})[1] == "partial"
+    except ValueError:
+        return False
+
+
+def creates_partial_task(live, intended, branch):
+    """Whether publishing INTENDED over LIVE would turn a PR that is not a partial task PR into one."""
+    return partial_task(intended, branch) and not partial_task(live, branch)
+
+
 def completion_evidence(body, issue):
     """The completion a body's own Refs/Closes text states for ISSUE: "partial" for an explicit
     Refs, "complete" for a closing keyword, None when the body says nothing about it."""

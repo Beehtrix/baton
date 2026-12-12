@@ -359,8 +359,9 @@ def test_a_github_description_update_failure_does_not_lend_a_slot(ctx, monkeypat
             return body
         if fields == "headRefName,body":
             return {"headRefName": "agent/issue-5", "body": body}
-        if fields == "state,labels,headRefOid,body":
-            return {"state": "OPEN", "labels": [{"name": "agent-fix"}], "headRefOid": head, "body": body}
+        if fields == "state,labels,headRefOid,body,headRefName":
+            return {"state": "OPEN", "labels": [{"name": "agent-fix"}], "headRefOid": head, "body": body,
+                    "headRefName": "agent/issue-5"}
         if fields == "headRefOid":
             return {"headRefOid": head}
         if "comments" in fields:
@@ -392,7 +393,7 @@ def test_a_second_tick_finishes_a_deferred_description_edit(ctx, worktree, monke
     monkeypatch.setattr(handoff, "clock", lambda: clock["now"])
     monkeypatch.setattr(fix.pr_helpers, "sleep", lambda *_: None)
     pr = "11"
-    original = ("<!-- baton-task issue=297 completion=complete -->\n\nCloses #297\n\n"
+    original = ("<!-- baton-task issue=297 completion=partial -->\n\nRefs #297\n\n"
                 "## Summary\nOld.\n\n## Checks to verify\nnone\n")
     live = original
     resumes_review = route in ("review", "switch-review")
@@ -450,7 +451,7 @@ def test_a_second_tick_finishes_a_deferred_description_edit(ctx, worktree, monke
                 sh(cwd, "git", "commit", "-q", "-m", "Grok fix")
             Path(ctx.env["CTX"], f"pr-{pr}-body.md").write_text(original.replace("Old.", "Revised."))
             return {**DONE, "outcome": "RESULT: fixed",
-                    "reply": "## Checks to verify\nnone\n\nTASK: partial\nRESULT: fixed"}
+                    "reply": "## Checks to verify\nnone\n\nTASK: complete\nRESULT: fixed"}
         assert vendor == "codex"
         assert Path(ctx.env["CTX"], f"pr-{pr}-description.md").read_text().rstrip("\n") == live.rstrip("\n")
         Path(f"{output}.body").write_text(live)
@@ -532,7 +533,7 @@ def test_a_second_tick_finishes_a_deferred_description_edit(ctx, worktree, monke
         clock["now"] = 1_120
         assert ctx.make().run() == 0, "\n".join(ctx.log().splitlines()[before_log:])
     new_log = "\n".join(ctx.log().splitlines()[before_log:])
-    assert "completion=partial" in live and "Refs #297" in live and "Revised." in live, (live, new_log)
+    assert "completion=complete" in live and "Closes #297" in live and "Revised." in live, (live, new_log)
     if route == "switch-no-commit":
         # Description text change counts as progress; no second worker is required.
         assert agent_calls == ["grok"] and not verified

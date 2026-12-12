@@ -309,9 +309,9 @@ def _retry_files(reason):
 def test_a_switched_fixer_drops_the_former_producers_pending_task_write(run, monkeypatch):
     _admit_stub_fixer(run, monkeypatch)
     clock, _ = _flaky_edits(monkeypatch, fail_until=1_060)
-    initial = COMPLETE.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
+    initial = BODY.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
     run.fake_gh.set(body=initial, headRefName="cursor/issue-419")
-    run.agent(grok_plan("Agreed.\nTASK: partial\nRESULT: fixed", commit=False))
+    run.agent(grok_plan("Agreed.\nTASK: complete\nRESULT: fixed", commit=False))
     assert run.fix("grok")["rc"] == 75
     assert _retry_files("fix_task_write_failed")
 
@@ -319,7 +319,7 @@ def test_a_switched_fixer_drops_the_former_producers_pending_task_write(run, mon
     run.agent(grok_plan("## Checks to verify\n- /billing: badge\n\nRESULT: fixed"))
     assert run.fix("stub")["rc"] == 0
     assert [call[0] for call in run.agent_calls] == ["grok", "stub"]
-    assert "completion=partial" not in run.body()
+    assert "completion=complete" not in run.body()
     assert not _retry_files("fix_task_write_failed")
 
 
@@ -363,9 +363,9 @@ def test_a_switched_fixer_whose_verify_fails_then_retries_still_credits_the_earl
 def test_a_stub_fix_that_fails_a_task_write_leaves_no_reply_files(run, monkeypatch, gh):
     _admit_stub_fixer(run, monkeypatch)
     state = Path(os.environ["STATE"])
-    initial = COMPLETE.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
+    initial = BODY.replace("## Checks to verify\nnone", "## Checks to verify\n- /billing: badge")
     gh.set(body=initial, headRefName="cursor/issue-419")
-    run.agent(grok_plan("Agreed.\nTASK: partial\nRESULT: fixed", commit=False))
+    run.agent(grok_plan("Agreed.\nTASK: complete\nRESULT: fixed", commit=False))
     gh.fail("edit-before-write")
     assert run.fix("stub")["rc"] == 1
     for name in (f"stub-fix-base-{PR}", f"stub-fix-task-{PR}", f"pr-{PR}-fix-owner", f"pr-body-base-{PR}"):
@@ -377,9 +377,9 @@ def test_a_fixer_switch_over_a_pending_grok_request_applies_none_of_it_and_pushe
     state, ctx = Path(os.environ["STATE"]), Path(env_ctx())
     base = run.remote_head()
     clock, _ = _flaky_edits(monkeypatch, fail_until=1_060)
-    run.fake_gh.set(body=COMPLETE)
-    request = COMPLETE.replace("Disabled buttons.", "Grok's superseded description.")
-    run.agent(grok_plan("## Checks to verify\n- /billing: brand colour\nTASK: partial\nRESULT: fixed", request=request))
+    run.fake_gh.set(body=BODY)
+    request = BODY.replace("Disabled buttons.", "Grok's superseded description.")
+    run.agent(grok_plan("## Checks to verify\n- /billing: brand colour\nTASK: complete\nRESULT: fixed", request=request))
     assert run.fix("grok")["rc"] == 75
     assert run.pushed_new and run.remote_head() == base   # Grok's commit is local only
     # Pending Grok state with no deferred write to replay: request, baseline, task, checks, owner.
@@ -394,7 +394,7 @@ def test_a_fixer_switch_over_a_pending_grok_request_applies_none_of_it_and_pushe
     assert run.fix("stub")["rc"] == 0
     assert [call[0] for call in run.agent_calls] == ["grok", "stub"]
     assert "Grok's superseded description." not in run.body() and "brand colour" not in run.body()
-    assert "completion=partial" not in run.body()
+    assert "completion=complete" not in run.body()
     # Stub committed nothing, so the pushed head is Grok's earlier local commit.
     assert run.pushed() and run.remote_head() != base
     assert _owner() is None

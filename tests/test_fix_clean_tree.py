@@ -605,8 +605,8 @@ def refuse_dirty_resume(run, clock, fixer, retry, *, after_refusal=None):
 def defer_task_write(run, monkeypatch, fixer):
     """A no-commit fix whose TASK write GitHub refuses (rc 75); returns the clock."""
     clock, _ = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE)
-    run.agent(grok_plan("TASK: partial\nRESULT: fixed", commit=False) if fixer == "grok"
+    run.fake_gh.set(body=BODY)
+    run.agent(grok_plan("TASK: complete\nRESULT: fixed", commit=False) if fixer == "grok"
               else {**_TASK_REPLY, "commit": False})
     assert run.fix(fixer)["rc"] == 75
     return clock
@@ -616,7 +616,7 @@ def defer_task_write(run, monkeypatch, fixer):
 def test_a_deferred_task_write_is_dropped_when_the_tree_turns_dirty(run, monkeypatch, fixer):
     clock = defer_task_write(run, monkeypatch, fixer)
     refuse_dirty_resume(run, clock, fixer, "fix_task_write_failed")
-    assert run.body() == COMPLETE
+    assert run.body() == BODY
 
 
 @pytest.mark.parametrize("fixer", ["claude", "grok"])
@@ -701,5 +701,5 @@ def test_a_deferred_task_write_is_dropped_when_head_cannot_be_read_on_resume(run
     make_head_unreadable()
     clock["now"] = 1_060
     assert run.fix(fixer)["rc"] not in (0, 75)
-    assert body_edits(run) == edits and run.body() == COMPLETE
+    assert body_edits(run) == edits and run.body() == BODY
     assert any("git HEAD could not be read" in line for line in run.runner_log()), run.runner_log()

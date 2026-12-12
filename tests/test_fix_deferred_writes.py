@@ -18,7 +18,7 @@ from test_fix import (  # noqa: F401  (fixtures)
 def test_a_deferred_task_write_resumes_verify_and_push_without_a_second_worker(run, monkeypatch):
     clock, _ = _flaky_edits(monkeypatch)
     run.verify_gate_script("")
-    run.fake_gh.set(body=COMPLETE)
+    run.fake_gh.set(body=BODY)
     run.agent(_TASK_REPLY)
     main = advance_main(run)
     assert run.fix("claude")["rc"] == 75
@@ -28,13 +28,13 @@ def test_a_deferred_task_write_resumes_verify_and_push_without_a_second_worker(r
     assert run.fix("claude")["rc"] == 0
     assert run.gate_ran()
     assert len(run.agent_calls) == 1 and run.pushed() and not run.labelled()
-    assert "completion=partial" in run.body()
+    assert "completion=complete" in run.body()
     assert_writer_base(run, main)
 
 
 def test_a_restart_after_the_task_edit_continues_without_another_edit_or_worker(run, monkeypatch):
     clock, edits = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE)
+    run.fake_gh.set(body=BODY)
     run.agent({**_TASK_REPLY, "file": "## Checks to verify\nnone\n\nRESULT: fixed\n"})
     run.verify_gate_script("")
     assert run.fix()["rc"] == 75
@@ -47,7 +47,7 @@ def test_a_restart_after_the_task_edit_continues_without_another_edit_or_worker(
         stopped.setattr(fix.Runner, "verify", interrupted)
         with pytest.raises(InterruptedError):
             run.fix()
-    assert "completion=partial" in run.body()
+    assert "completion=complete" in run.body()
     assert run.pushed_new and not run.gate_ran()
     edit_count = len(edits)
 
@@ -59,7 +59,7 @@ def test_a_restart_after_the_task_edit_continues_without_another_edit_or_worker(
 @pytest.mark.parametrize("damage", ["missing", "empty", "wrong_type"])
 def test_a_damaged_task_continuation_hands_off_before_reconciling(run, monkeypatch, damage):
     clock, edits = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE)
+    run.fake_gh.set(body=BODY)
     run.agent(_TASK_REPLY)
     assert run.fix()["rc"] == 75
     paths = list((run.root / "state").glob("handoff-*-fix_task_write_failed.json"))
@@ -79,14 +79,14 @@ def test_a_damaged_task_continuation_hands_off_before_reconciling(run, monkeypat
     edit_count = len(edits)
     assert run.fix()["rc"] == 1 and run.labelled()
     assert len(edits) == edit_count and len(run.agent_calls) == 1
-    assert run.body() == COMPLETE
-    assert not any("state,labels,headRefOid,body" in call for call in run.fake_gh.calls()[calls_before:])
+    assert run.body() == BODY
+    assert not any("state,labels,headRefOid,body,headRefName" in call for call in run.fake_gh.calls()[calls_before:])
 
 
 def test_a_grok_continuation_without_resume_hands_off_before_reconciling(run, monkeypatch):
     clock, edits = _flaky_edits(monkeypatch, fail_until=1_060)
-    run.fake_gh.set(body=COMPLETE, headRefName="cursor/issue-419")
-    run.agent(grok_plan("TASK: partial\nRESULT: fixed", commit=False))
+    run.fake_gh.set(body=BODY, headRefName="cursor/issue-419")
+    run.agent(grok_plan("TASK: complete\nRESULT: fixed", commit=False))
     assert run.fix("grok")["rc"] == 75
     paths = list((run.root / "state").glob("handoff-*-fix_task_write_failed.json"))
     assert paths
@@ -98,19 +98,19 @@ def test_a_grok_continuation_without_resume_hands_off_before_reconciling(run, mo
     edit_count = len(edits)
     assert run.fix("grok")["rc"] == 1 and run.labelled()
     assert len(edits) == edit_count and len(run.agent_calls) == 1
-    assert run.body() == COMPLETE
+    assert run.body() == BODY
 
 
 def test_a_deferred_task_write_still_refreshes_the_fixers_checks(run, monkeypatch):
     clock, _ = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE)
-    run.agent({"commit": False, "reply": "TASK: partial\nRESULT: fixed",
+    run.fake_gh.set(body=BODY)
+    run.agent({"commit": False, "reply": "TASK: complete\nRESULT: fixed",
                "file": "## Checks to verify\n- /billing: brand colour\n\nRESULT: fixed\n"})
     assert run.fix("claude")["rc"] == 75
     assert section(run.body(), "Checks to verify") == "none"
     clock["now"] = 1_060
     assert run.fix("claude")["rc"] == 0 and len(run.agent_calls) == 1
-    assert "completion=partial" in run.body()
+    assert "completion=complete" in run.body()
     assert section(run.body(), "Checks to verify") == "- /billing: brand colour"
     assert not run.labelled()
 
@@ -118,10 +118,10 @@ def test_a_deferred_task_write_still_refreshes_the_fixers_checks(run, monkeypatc
 @pytest.mark.parametrize("fixer", ["claude", "grok"])
 def test_a_deferred_task_write_posts_the_discard_comment_once(run, monkeypatch, fixer):
     clock, _ = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    run.fake_gh.set(body=BODY, headRefName="cursor/issue-419")
     bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
     if fixer == "grok":
-        run.agent(grok_plan("TASK: partial\nRESULT: fixed", request=bad, commit=False))
+        run.agent(grok_plan("TASK: complete\nRESULT: fixed", request=bad, commit=False))
     else:
         run.agent({**_TASK_REPLY, "description": bad, "commit": False})
     assert run.fix(fixer)["rc"] == 75
@@ -129,14 +129,14 @@ def test_a_deferred_task_write_posts_the_discard_comment_once(run, monkeypatch, 
     clock["now"] = 1_060
     assert run.fix(fixer)["rc"] == 0 and len(run.agent_calls) == 1
     assert len([c for c in run.comments() if "Discarded the PR description request" in c]) == 1
-    assert "Nope." not in run.body() and "completion=partial" in run.body()
+    assert "Nope." not in run.body() and "completion=complete" in run.body()
 
 
 def test_a_deferred_grok_task_write_still_pushes_its_commit(run, monkeypatch):
     clock, _ = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    run.fake_gh.set(body=BODY, headRefName="cursor/issue-419")
     run.verify_gate_script("")
-    run.agent(grok_plan("TASK: partial\nRESULT: fixed"))
+    run.agent(grok_plan("TASK: complete\nRESULT: fixed"))
     main = advance_main(run)
     assert run.fix("grok")["rc"] == 75 and run.pushed_new and not run.gate_ran()
     (run.root / "state" / f"grok-fix-task-{PR}").unlink()
@@ -144,7 +144,7 @@ def test_a_deferred_grok_task_write_still_pushes_its_commit(run, monkeypatch):
     assert move_main(run) != main
     clock["now"] = 1_060
     assert run.fix("grok")["rc"] == 0 and len(run.agent_calls) == 1
-    assert run.gate_ran() and run.pushed() and "completion=partial" in run.body()
+    assert run.gate_ran() and run.pushed() and "completion=complete" in run.body()
     assert_writer_base(run, main)
 
 
@@ -162,18 +162,18 @@ def test_a_discard_survives_deferred_task_and_checks_writes(run, monkeypatch, fi
         return call(*args, input=input, limit=limit)
 
     monkeypatch.setattr(fix.pr_helpers, "call", defer_checks)
-    run.fake_gh.set(body=COMPLETE, headRefName="cursor/issue-419")
+    run.fake_gh.set(body=BODY, headRefName="cursor/issue-419")
     bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
     checks = "## Checks to verify\n- /billing: brand colour\n"
     if fixer == "grok":
-        run.agent(grok_plan(f"TASK: partial\n{checks}\nRESULT: fixed", request=bad, commit=False))
+        run.agent(grok_plan(f"TASK: complete\n{checks}\nRESULT: fixed", request=bad, commit=False))
     else:
         run.agent({**_TASK_REPLY, "file": checks, "description": bad, "commit": False})
     assert run.fix(fixer)["rc"] == 75
-    assert run.body() == COMPLETE
+    assert run.body() == BODY
     clock["now"] = 1_060
     assert run.fix(fixer)["rc"] == 75
-    assert "completion=partial" in run.body()
+    assert "completion=complete" in run.body()
     assert section(run.body(), "Checks to verify") == "none"
     assert not any("baton-description-discarded" in c for c in run.comments())
 
@@ -199,13 +199,13 @@ def test_a_malformed_pr_head_response_hands_off_without_saving_or_editing(run, m
         return call(*args, input=input, limit=limit)
 
     monkeypatch.setattr(fix.pr_helpers, "call", malformed_head)
-    run.fake_gh.set(body=COMPLETE)
+    run.fake_gh.set(body=BODY)
     if operation == "task":
         run.agent(_TASK_REPLY)
     else:
         run.agent({"commit": False, "file": "## Checks to verify\n- /billing: brand colour\n"})
     assert run.fix()["rc"] == 1 and run.labelled()
-    assert edits == [] and run.body() == COMPLETE
+    assert edits == [] and run.body() == BODY
     assert not any(f"handoff-retry fix_{operation}_" in line for line in run.runner_log())
 
 
@@ -215,7 +215,7 @@ def test_an_exhausted_task_write_hands_off_exactly_once(run, monkeypatch):
     clock, edits = _flaky_edits(monkeypatch, fail_until=10 ** 9)
     notes = []
     monkeypatch.setattr(handoff.notify, "notify", lambda title, text="": notes.append((title, text)))
-    run.fake_gh.set(body=COMPLETE)
+    run.fake_gh.set(body=BODY)
     run.agent(_TASK_REPLY)
     assert run.fix("claude")["rc"] == 75
     clock["now"] = 1_060
@@ -229,7 +229,7 @@ def test_an_exhausted_task_write_hands_off_exactly_once(run, monkeypatch):
 
 def test_a_pr_closed_during_the_last_attempt_clears_without_a_handoff(run, monkeypatch):
     clock, _ = _flaky_edits(monkeypatch, fail_until=10 ** 9)
-    run.fake_gh.set(body=COMPLETE)
+    run.fake_gh.set(body=BODY)
     run.agent({"commit": False, "reply": "RESULT: fixed",
                "file": "## Checks to verify\n- /billing: brand colour\n\nRESULT: fixed\n"})
     assert run.fix("claude")["rc"] == 75
@@ -251,7 +251,7 @@ def test_a_pr_closed_during_the_last_attempt_clears_without_a_handoff(run, monke
 
 
 def test_a_landed_checks_refresh_counts_as_progress_when_the_body_cannot_be_read_after(run, monkeypatch):
-    run.fake_gh.set(body=COMPLETE)
+    run.fake_gh.set(body=BODY)
     run.agent({"commit": False, "reply": "RESULT: fixed",
                "file": "## Checks to verify\n- /billing: brand colour\n\nRESULT: fixed\n"})
     body = fix.pr_helpers.body
@@ -265,19 +265,19 @@ def test_a_landed_checks_refresh_counts_as_progress_when_the_body_cannot_be_read
 
 
 def test_an_unreadable_pr_head_hands_off_before_a_task_write_is_saved(run, gh):
-    gh.set(body=COMPLETE, headRefOid="")
+    gh.set(body=BODY, headRefOid="")
     run.agent(_TASK_REPLY)
     assert run.fix("claude")["rc"] == 1 and run.labelled()
-    assert "completion=partial" not in run.body()
+    assert "completion=complete" not in run.body()
 
 
 def test_a_deferred_replacement_description_preserves_the_owners_issue_correction(run, monkeypatch):
     clock, _ = _flaky_edits(monkeypatch)
-    run.fake_gh.set(body=COMPLETE, headRefName="owner-branch")
-    request = COMPLETE.replace("Disabled buttons.", "Revised description.")
-    run.agent(grok_plan("## Checks to verify\nnone\n\nTASK: partial\nRESULT: fixed", request=request, commit=False))
+    run.fake_gh.set(body=BODY, headRefName="owner-branch")
+    request = BODY.replace("Disabled buttons.", "Revised description.")
+    run.agent(grok_plan("## Checks to verify\nnone\n\nTASK: complete\nRESULT: fixed", request=request, commit=False))
     assert run.fix("grok")["rc"] == 75
-    corrected = COMPLETE.replace("419", "420").replace("## Checks to verify\nnone", "## Checks to verify\n- Owner check")
+    corrected = BODY.replace("419", "420").replace("## Checks to verify\nnone", "## Checks to verify\n- Owner check")
     run.fake_gh.set(body=corrected)
     clock["now"] = 1_060
     # Section 5: a changed body during the wait discards the description; the TASK: write then
