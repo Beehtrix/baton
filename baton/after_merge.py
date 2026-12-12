@@ -8,6 +8,7 @@ The Linear key is read here into a local variable; no agent inherits it.
 
 from . import session
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ import urllib.error
 import urllib.request
 
 from . import credentials, md, notify as notifier, vendors
-from .common import format_author_marker, parse_role_header, prepend_author_marker, strip_markers
+from .common import format_author_marker, parse_role_header, prepend_author_marker, defang_markers
 from .notify import log, notify
 from .pr import body as pr_body, create_issue, gh, missing_requested_labels, view, why
 
@@ -78,6 +79,13 @@ def adopted_nits(fixes):
         if ref and ADOPTED.match(text.lstrip("`")[ref.end():]):
             found.add(ref.group())
     return found
+
+
+def nit_to_file(pr, ranges, adopted, text):
+    """The defanged TEXT of a nit when it is worth filing, else None: the text checked is the
+    text filed."""
+    clean = defang_markers(text)
+    return clean if worth_filing(pr, ranges, adopted, clean) else None
 
 
 def worth_filing(pr, ranges, adopted, text):
@@ -165,16 +173,31 @@ def _combined_author(authors):
     return vendor, (next(iter(models)) if len(models) == 1 and all(m == next(iter(models)) for _, m in authors) else "unknown")
 
 
-def file_bug(pr, src, text, *, author=("", "")):
-    """The new issue's number, or None when gh failed."""
-    clean = strip_markers(text).rstrip("\n")
+def _new_bug(pr, text, seen):
+    """(title, dedup key) of the side bug in TEXT, recording the key in SEEN; (title, None) when it
+    is already filed or the PR names it by number. The title is the defanged, capped one file_bug
+    files, and CLEAN is the defanged body text."""
+    clean = defang_markers(text).rstrip("\n")
     bug = clean.split("\n", 1)[0].split(" — ", 1)[0]
+    if len(bug) > 120:   # a cap must not merge distinct bugs sharing a prefix: keep a hash of the whole title
+        tag = f" [{hashlib.sha1(md.bug_key(bug).encode()).hexdigest()[:8]}]"
+        bug = bug[:120 - len(tag)].rstrip() + tag
+    key = md.bug_key(bug)
+    if key in seen or NAMED_ISSUE.match(text):
+        log(f"PR #{pr}: side bug already filed: {bug}")
+        return bug, None, clean
+    seen.add(key)
+    return bug, key, clean
+
+
+def file_bug(pr, src, bug, clean, *, author=("", "")):
+    """The new issue's number, or None when gh failed. BUG and CLEAN come from _new_bug."""
     labels = ("needs-triage",)
     body = f"{clean}\n\nFound while working on {src}, outside its scope."
     if author[0]:
         body = prepend_author_marker(body, format_author_marker(author[0], author[1]))
     created, applied = create_issue(
-        repo(), title=bug[:120], labels=labels,
+        repo(), title=bug, labels=labels,
         body=body,
         allow_unlabelled=True, context=f"PR #{pr}: side bug")
     if created.returncode != 0:
@@ -202,13 +225,10 @@ def file_pr_bugs(pr, issue):
     for kind, text in md.items(md.section("Follow-ups", pr_body(pr) or "")):
         if kind != "bug":
             continue
-        bug = strip_markers(text).split("\n", 1)[0].split(" — ", 1)[0]
-        key = md.bug_key(bug)
-        if key in seen or NAMED_ISSUE.match(text):
-            log(f"PR #{pr}: side bug already filed: {bug}")
+        bug, key, clean = _new_bug(pr, text, seen)
+        if key is None:
             continue
-        seen.add(key)
-        if number := file_bug(pr, src, text, author=author):
+        if number := file_bug(pr, src, bug, clean, author=author):
             with open(done, "a") as file:
                 file.write(key + "\n")
             filed.append(f"- #{number} {bug}")
@@ -250,15 +270,11 @@ def follow_ups(pr, issue):
     for source_author, section_text in noted_sources:
         for kind, text in md.items(section_text):
             if kind == "bug":
-                bug = strip_markers(text).split("\n", 1)[0].split(" — ", 1)[0]
-                key = md.bug_key(bug)
-                if key in seen or NAMED_ISSUE.match(text):
-                    log(f"PR #{pr}: side bug already filed: {bug}")
-                    continue
-                seen.add(key)
-                file_bug(pr, src, text, author=source_author)
-            elif not drop_nits and worth_filing(pr, ranges, adopted, text):
-                other += f"- {strip_markers(text)}\n"
+                bug, key, clean = _new_bug(pr, text, seen)
+                if key is not None:
+                    file_bug(pr, src, bug, clean, author=source_author)
+            elif not drop_nits and (clean := nit_to_file(pr, ranges, adopted, text)) is not None:
+                other += f"- {clean}\n"
                 followup_authors.append(source_author)
 
     # Each review comment's Nits; a later round lists only what is new.
@@ -271,8 +287,8 @@ def follow_ups(pr, issue):
         while lines and not lines[0]:
             lines.pop(0)
         for _, text in md.items("\n".join(lines).rstrip("\n")):
-            if worth_filing(pr, ranges, adopted, text):
-                nits += f"- {strip_markers(text)}\n"
+            if (clean := nit_to_file(pr, ranges, adopted, text)) is not None:
+                nits += f"- {clean}\n"
                 followup_authors.append(source_author)
 
     if drop_nits:
