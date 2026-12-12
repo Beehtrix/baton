@@ -266,12 +266,17 @@ def test_a_replayed_stop_with_its_reservation_and_decision_records_the_refusal(a
     assert not world.grant_file.exists()
 
 
-def test_an_interrupted_refusal_is_replayed_once_the_input_reads_again(adv, world, monkeypatch):
+def reserved_round_with_a_security_point(adv, world):
+    """Round 2 already reserved, an open security point on PR #47 and an advisor that would grant again."""
     settings(adv)
-    adv.replies = [EXTRA]
     world.comments["47"] = [review_comment(1, ("security", "open"))]
     world.grant_file.parent.mkdir(parents=True, exist_ok=True)
     world.grant_file.write_text("earlier 2\n")
+    adv.replies = [EXTRA]
+
+
+def test_an_interrupted_refusal_is_replayed_once_the_input_reads_again(adv, world, monkeypatch):
+    reserved_round_with_a_security_point(adv, world)
     real_finish = handoff._finish
 
     def interrupted(*args, **kwargs):
@@ -279,13 +284,11 @@ def test_an_interrupted_refusal_is_replayed_once_the_input_reads_again(adv, worl
 
     monkeypatch.setattr(handoff, "_finish", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        handoff.perform(adv.env, "review_limit", kind="pr", number=47, title="t", text="Round limit reached.",
-                        hooks=world.hooks, snapshot="snapshot", revalidate=lambda: True, grant_round="2")
+        stop(adv, world, actions=None)
     monkeypatch.setattr(handoff, "_finish", real_finish)
     assert world.grant_file.exists() and len(decisions(adv)) == 1
     world.comments["47"] = []   # the input reads again, and nothing matches any more
-    result = handoff.perform(adv.env, "review_limit", kind="pr", number=47, title="t", text="Round limit reached.",
-                             hooks=world.hooks, snapshot="snapshot", revalidate=lambda: True, grant_round="2")
+    result = stop(adv, world, actions=None)
     assert result.action == "handoff" and result.handed_off and len(adv.calls) == 1
     assert not world.grant_file.exists() and advisor.pending_decisions(adv.env, "pr", 47) == []
     [comment] = world.posted
@@ -387,11 +390,7 @@ def test_an_issue_stop_matches_the_issue_label_only(adv, world):
 
 
 def test_a_reserved_round_is_not_resumed_and_its_reservation_is_retired(adv, world):
-    settings(adv)
-    world.comments["47"] = [review_comment(1, ("security", "open"))]
-    world.grant_file.parent.mkdir(parents=True, exist_ok=True)
-    world.grant_file.write_text("earlier 2\n")
-    adv.replies = [EXTRA]
+    reserved_round_with_a_security_point(adv, world)
     result = stop(adv, world)
     assert result.action == "handoff" and result.handed_off and not world.grant_file.exists()
     [record] = decisions(adv)
