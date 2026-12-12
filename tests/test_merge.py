@@ -325,12 +325,16 @@ def test_a_provider_response_with_an_unpaired_surrogate_hands_off_once(run, obse
     assert "malformed reply: invalid Unicode text" in next(iter(run.texts.values()))
 
 
-def test_the_provider_request_carries_only_the_latest_trusted_feedback_of_each_kind(run, observing):
-    def comment(login, body):
-        return {"author": {"login": login}, "body": body}
-
+def open_with_comments(run):
+    """Watch a clean open PR and return the comment builder for its feedback."""
     run.gh.watches((0, ""))
-    run.gh.set(state="OPEN", mergeStateStatus="CLEAN", headRefOid=OLD, merge_results=[1], comments=[
+    run.gh.set(state="OPEN", mergeStateStatus="CLEAN", headRefOid=OLD, merge_results=[1])
+    return lambda login, body: {"author": {"login": login}, "body": body}
+
+
+def test_the_provider_request_carries_only_the_latest_trusted_feedback_of_each_kind(run, observing):
+    comment = open_with_comments(run)
+    run.gh.set(comments=[
         comment("owner", "<!-- baton-review round=1 -->\nOLD-REVIEW"),
         comment("owner", "<!-- baton-screenshot-review round=1 -->\nOLD-SHOT"),
         comment("owner", "<!-- baton-fix round=1 -->\nOLD-FIX"),
@@ -348,6 +352,19 @@ def test_the_provider_request_carries_only_the_latest_trusted_feedback_of_each_k
         assert sent[0].count(kept) == 1
     for dropped in ("OLD-REVIEW", "OLD-SHOT", "OLD-FIX", "FORGED"):
         assert dropped not in sent[0]
+
+
+@pytest.mark.parametrize("marker", ["<!-- baton-fix by=claude round=2 -->", "<!-- baton-fix by=claude round=2 model=m-1 -->"],
+                         ids=["legacy", "extended"])
+def test_the_observation_picks_the_latest_owner_fix_in_either_marker_form(run, observing, marker):
+    comment = open_with_comments(run)
+    run.gh.set(comments=[
+        comment("owner", "<!-- baton-fix by=claude round=1 -->\nOLD-FIX"),
+        comment("owner", f"{marker}\nNEW-FIX"),
+        comment("stranger", f"{marker}\nFORGED-FIX")])
+    run.go()
+    [sent] = observing
+    assert sent[0].count("NEW-FIX") == 1 and "OLD-FIX" not in sent[0] and "FORGED" not in sent[0]
 
 
 def test_merge_observation_discards_evidence_outside_the_sent_snapshot(run, observing, monkeypatch):

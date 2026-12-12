@@ -24,13 +24,13 @@ def no_commit_handoff(run):
 def test_the_fix_comment_carries_the_loop_id_and_round(run, design):
     run.agent({"file": REJECTED, "commit": False})
     run.fix()
-    assert run.comments()[0].startswith("<!-- baton-fix by=claude loop=1700-abc round=2 -->\n")
+    assert run.comments()[0].startswith("<!-- baton-fix by=claude loop=1700-abc round=2 model=unknown -->\n")
 
 
 def test_a_fix_comment_outside_a_loop_keeps_the_plain_marker(run):
     run.agent({"file": "## Must fix\n1. adopted — x\n\nRESULT: fixed\n"})
     assert run.fix()["rc"] == 0
-    assert run.comments()[0].startswith("<!-- baton-fix by=claude -->\n")
+    assert run.comments()[0].startswith("<!-- baton-fix by=claude model=unknown -->\n")
 
 
 def test_design_only_feedback_answered_all_rejected_needs_no_commit(run, design):
@@ -67,7 +67,7 @@ GROK_REJECTED = "## Design findings\nD1.1. rejected — 24 px is the brand spaci
 def test_a_grok_fix_comment_carries_the_loop_id_and_round(run, design):
     run.agent(grok_plan(GROK_REJECTED, commit=False))
     run.fix("grok")
-    assert run.comments()[0].startswith("<!-- baton-fix by=grok loop=1700-abc round=2 -->\n")
+    assert run.comments()[0].startswith("<!-- baton-fix by=grok loop=1700-abc round=2 model=unknown -->\n")
 
 
 def test_a_grok_rejection_only_fix_needs_no_commit(run, design):

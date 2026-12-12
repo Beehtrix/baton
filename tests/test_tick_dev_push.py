@@ -12,7 +12,7 @@ import pytest
 
 from baton import dev, fix, handoff, spec, tick
 from baton.common import Deferred
-from conftest import sh
+from conftest import push_outage, sh
 from test_tick import (  # noqa: F401  (fixtures)
     DONE, REAL_VERDICT_PLAN, STOP_QUOTE, _reasons, _watch_handoffs, assert_dev_base, assert_quote_defanged, body_of,
     ctx, defer_loop, deferred_review, devrun, env, flight, implements, interrupted_run, issue, issues, move_main,
@@ -74,17 +74,7 @@ def test_a_transient_dev_push_defers_then_recovers_without_a_second_worker(devru
     """dev_push_failed: no early replay, one worker, landed after 60s (#151)."""
     from baton import common, handoff, session
 
-    clock = {"now": 1_000}
-    monkeypatch.setattr(handoff, "clock", lambda: clock["now"])
-    pushes, real = [], common.push
-
-    def flaky(wt, ref, *, upstream=False, signoff=False):
-        pushes.append(clock["now"])
-        if clock["now"] < 1_060:
-            return common.PushResult(False, transient=True, detail="connection refused")
-        return real(wt, ref, upstream=upstream, signoff=signoff)
-
-    monkeypatch.setattr(dev, "push", flaky)
+    clock, pushes = push_outage(monkeypatch, dev)
     devrun.script = [implements()]
     main = sh(devrun.repo, "git", "rev-parse", "origin/main").strip()
     t, rc = devrun.go()
@@ -171,6 +161,7 @@ def test_failed_verification_posts_the_failure(devrun):
     assert rc == 80 and not devrun.gh.ran("pr", "create")
     note, = devrun.gh.ran("issue", "comment")
     assert "Local CI verification failed before push after 2 of 2 fix rounds. Nothing was pushed.\n\ntests failed: x" in body_of(note)
+    assert body_of(note).split("\n")[0].endswith("by=codex -->")   # a runner notice names no model
     assert "#300: local CI verification failed" in devrun.log()
 
 

@@ -28,7 +28,7 @@ import time
 import uuid
 
 from . import agents, base_note, baseline, design_findings, dispatch, e2e_gate, hooks as telemetry, md, notify, pick, pr as pr_helpers, pr_contract, prompts, recovery, restart, scratch, tiers, vendors, verify_report
-from .common import Deferred, Exhausted, RestoreFailed, changed, child_env, git, git_result, outcome_line, push
+from .common import Deferred, Exhausted, RestoreFailed, changed, child_env, git, git_result, model_suffix, outcome_line, push, valid_model
 
 REPLY_CAP = 60000
 PARTIAL_NOTE_CAP = 1000   # of a cut-off reply, in the handoff note
@@ -150,6 +150,7 @@ class Runner:
         self.ci_failed_head = ""
         self.push_caller = "ci" if round == "ci" else "review" if round else "standalone"
         self.last_fixer = ""
+        self.discard_by = self.discard_model = ""   # the run whose description was discarded (travels with the discard)
         self.attempt_authors = []
         self.prior_author = ""   # the earlier reply producer whose commits this attempt carries
         self.retry_context = {}
@@ -392,6 +393,7 @@ class Runner:
     def finish_push(self, pr, binding, url):
         """Continuation after a landed or freshly successful fix push (#151)."""
         from . import handoff as owner_handoff
+        self.adopt_discard(binding)
         if binding["next"] == "handoff":
             reason = binding["handoff_reason"]
             title = (f"PR #{pr} has questions" if reason == "fix_needs_info"
@@ -551,7 +553,7 @@ class Runner:
                 "branch": branch, "ref": ref if ref in ("HEAD", branch) else "HEAD", "remote": remote, "upstream": upstream,
                 "wt": str(wt), "next": next_step, "outcome": outcome,
                 "handoff_reason": handoff_reason, "description_rc": description_rc,
-                "description_reason": description_reason or "", "who": who, "fixer": fixer,
+                "description_reason": description_reason or "", **self.discard_fields(), "who": who, "fixer": fixer,
                 "clear_cursor": clear_cursor, "feedback": self.push_feedback,
                 "caller": self.push_caller, "ci_head": self.ci_failed_head,
                 "base_note": self.base_evidence, "follow_ups": self.follow_up_entries(url),
@@ -1109,7 +1111,7 @@ class Runner:
                 "feedback": self.push_feedback or "", "fixer": fixer or self.last_fixer or "fixer",
                 "who": who, "consume": consume,
                 "description_rc": description_rc, "description_reason": description_reason or "",
-                "clear_cursor": bool(clear_cursor),
+                **self.discard_fields(), "clear_cursor": bool(clear_cursor),
             }
             pending = owner_handoff.prepare_retry(self.env, episode, reason, str(pr), binding)
             if pending is None:
@@ -1144,6 +1146,7 @@ class Runner:
     def finish_checks(self, pr, binding, *, resumed):
         """Continuation after a landed checks refresh (#151)."""
         from . import handoff as owner_handoff
+        self.adopt_discard(binding)
         if binding["description_rc"]:
             self.description_discarded(pr, binding["fixer"], binding["description_reason"])
         fixer = binding["fixer"]
@@ -1244,14 +1247,28 @@ class Runner:
         recovery.update_budget(self.env, self.env.runtime.issue or str(pr), str(pr), base_note=self.base_evidence)
         return base_note.writer_facts(self.base_evidence)
 
+    def note_discard(self, fixer, model):
+        """The run whose description was just discarded; only a dispatch that discards sets it."""
+        self.discard_by, self.discard_model = fixer, model or ""
+
+    def discard_fields(self):
+        """The saved attribution of a discard, as its own pair of record fields next to `fixer`."""
+        return {"description_by": self.discard_by, "description_model": self.discard_model}
+
+    def adopt_discard(self, record):
+        """Take the attribution a saved record carries; one saved before it existed carries none."""
+        self.discard_by, self.discard_model = record.get("description_by") or "", record.get("description_model") or ""
+
     def description_discarded(self, pr, fixer, reason):
-        """Log and best-effort comment a discarded description request; never fails the fix."""
+        """Log and best-effort comment a discarded description request; never fails the fix. The notice names
+        the run that wrote the description (FIXER only when none was saved), not a later fixer."""
+        by = self.discard_by or fixer
         detail = reason or "It was invalid or GitHub refused it"
-        notify.log(f"PR #{pr}: description request not applied ({fixer}) | {detail}")
+        notify.log(f"PR #{pr}: description request not applied ({by}) | {detail}")
         self.comment(
             pr,
-            f"<!-- baton-description-discarded by={fixer} -->\n"
-            f"Discarded the PR description request from {fixer}.\n\n{detail}",
+            f"<!-- baton-description-discarded by={by}{model_suffix(self.discard_model)} -->\n"
+            f"Discarded the PR description request from {by}.\n\n{detail}",
         )
 
     def clear_description_write(self, pr):
@@ -1579,7 +1596,7 @@ class Runner:
                 "starting": before, "intended": intended, "head": head, "want": want,
                 "feedback": self.push_feedback or "", "fixer": fixer or self.last_fixer or "fixer",
                 "who": who, "description_rc": description_rc, "description_reason": description_reason or "",
-                "clear_cursor": False, "resume": resume,
+                **self.discard_fields(), "clear_cursor": False, "resume": resume,
             }
             if self.retry_context:
                 binding["retry_context"] = self.retry_context
@@ -1609,6 +1626,7 @@ class Runner:
     # --- an artifact-protocol fixer ---
     def fix_pr(self, pr, wt, fixer, source, feedback, head="", *, owner_triggered=False):
         self.last_fixer = fixer
+        self.note_discard("", "")   # a new dispatch attributes only its own discard
         url = f"https://github.com/{self.repo}/pull/{pr}"
         self.push_feedback = self.capture_push_feedback(pr)
         fix_file = scratch.path(self.env.dirs, "fix", pr)
@@ -1656,9 +1674,7 @@ class Runner:
                     rest = reply_text
                 self.design_reply = rest
                 loop = f" loop={self.loop_id} round={self.round}" if self.loop_id and str(self.round).isdecimal() else ""
-                marker = (f"<!-- baton-fix by={fixer}{loop} outcome=needs-info -->"
-                          if outcome.startswith("RESULT: needs-info")
-                          else f"<!-- baton-fix by={fixer}{loop} -->")
+                marker = fix_marker(fixer, loop, outcome, out["model"])
                 if any(line.strip() and not line.startswith("RESULT: ") for line in rest.split("\n")):   # a checks-only reply has nothing to post; a bare marker would move the cutoff
                     self.comment(pr, f"{marker}\n{rest.rstrip(chr(10))}")
             self.hooks.fix(fixer, self.round or 0, out["reply"], str(fix_file))
@@ -1681,6 +1697,8 @@ class Runner:
                 if rc == 1:
                     return 1
                 description_rc = 2 if discarded else 0
+                if discarded:
+                    self.note_discard(fixer, model)
                 resume = {**resume, "description_changed": bool(description_changed)}
             Path(self.state, f"pr-body-base-{pr}").unlink(missing_ok=True)
             # A rejected body keeps the prior text; still apply a valid TASK: request.
@@ -1883,13 +1901,15 @@ class Runner:
         task_file = Path(self.state, f"{fixer}-fix-task-{pr}")
         design_file = Path(self.state, f"{fixer}-fix-design-{pr}")
         model = ""   # stays empty when a resume runs no agent
+        saved_by, saved_model = "", ""   # the run a saved task request came from, when no agent runs now
+        self.note_discard("", "")
         if agent_head is None:
             return self.fail_worktree_check(pr, wt, fixer, source, feedback, head, f"git HEAD could not be read in {wt}")
         head = self.claim_fix(pr, fixer, head, agent_head)
         base_file.write_text(head + "\n")
         request = Path(self.ctx, f"pr-{pr}-body.md")
         if task_file.is_file():
-            want, feedback_digest, saved_base = (task_file.read_text().split("\n") + ["", ""])[:3]
+            want, feedback_digest, saved_base, saved_by, saved_model = (task_file.read_text().split("\n") + [""] * 4)[:5]
             try:
                 self.base_evidence = json.loads(saved_base or "null")
             except ValueError:
@@ -1918,7 +1938,7 @@ class Runner:
                 env=self.env.with_runtime(shots_dir=str(shots), pr_body_file=str(request)), recover=pr,
                 verify_base="origin/main")
             outcome, reply_raw = out["outcome"], out["reply"] or ""
-            model = out["model"] or "unknown"
+            model = valid_model(out["model"])   # the saved task request is line-delimited: keep it one clean token
             self.reply = reply_raw
             want = pr_helpers.task_wanted(reply_raw)
             reply = "\n".join(line for line in notify.defang_logged(reply_raw, f"PR #{pr}: {fixer} fix reply").split("\n") if not line.startswith("RESULT: ")).rstrip("\n")
@@ -1931,9 +1951,7 @@ class Runner:
                 self.partial_note = self.partial_reply_note(reply)
             if reply.strip() and not cut_off:
                 loop = f" loop={self.loop_id} round={self.round}" if self.loop_id and str(self.round).isdecimal() else ""
-                marker = (f"<!-- baton-fix by={fixer}{loop} outcome=needs-info -->"
-                          if outcome.startswith("RESULT: needs-info")
-                          else f"<!-- baton-fix by={fixer}{loop} -->")
+                marker = fix_marker(fixer, loop, outcome, out["model"])
                 posted = self.capped_reply(reply)
                 if posted is None:   # the design answers alone do not fit: post nothing that parses as a partial answer
                     if not self.record(pr, fixer, wt, agent_head, "", ""):
@@ -1959,14 +1977,16 @@ class Runner:
                     design_file.write_text(json.dumps({"ids": list(self.design_ids), "reply": reply}))
                 # Publish the fixed attempt after saving its checks, before any GitHub edit.
                 temp = task_file.with_suffix(".tmp")
-                temp.write_text(f"{want}\n{self.push_feedback or ''}\n{json.dumps(self.base_evidence)}\n")
+                temp.write_text(f"{want}\n{self.push_feedback or ''}\n{json.dumps(self.base_evidence)}\n{fixer}\n{model}\n")
                 temp.replace(task_file)
         if (rc := self.reject_dirty_fix(
                 pr, wt, fixer, source, feedback, head, agent_head=agent_head)) is not None:
             return rc
         has_request = request.exists() or request.is_symlink()
+        run_by, run_model = (fixer, model) if model else (saved_by or fixer, saved_model)
         resume = {"head": head, "agent_head": agent_head, "description_changed": False,
-                  "model": model, "cursor_base": "", "base_note": self.base_evidence}
+                  "model": model, "cursor_base": "", "base_note": self.base_evidence,
+                  "run_by": run_by, "run_model": run_model}
         body_changed, description_reason, task_changed, discarded = False, "", False, False
         if has_request:
             rc, body_changed, description_reason, task_changed, discarded = self.write_description(
@@ -1978,6 +1998,7 @@ class Runner:
                 return 1
             resume = {**resume, "description_changed": bool(body_changed)}
             if discarded:
+                self.note_discard(run_by, run_model)
                 has_request = False
         if not has_request or discarded:
             rc, task_changed, log = self.write_task(
@@ -2024,6 +2045,7 @@ class Runner:
         if rc == 1:
             return 1
         if discarded:
+            self.note_discard(saved.get("run_by") or fixer, saved.get("run_model") or saved.get("model"))
             # After a discard, a valid TASK: change is its own write (#151 section 5).
             # The discard comment waits for the checks/push continuation, as today.
             resume = {**saved, "description_changed": False}
@@ -2233,6 +2255,12 @@ def fix_pr(runner, pr, wt, fixer, source, feedback, head="", *, owner_triggered=
     return rc
 
 
+def fix_marker(fixer, loop, outcome, model):
+    """The `baton-fix` line of a reply: the run's vendor and model after the existing fields."""
+    needs_info = " outcome=needs-info" if outcome.startswith("RESULT: needs-info") else ""
+    return f"<!-- baton-fix by={fixer}{loop}{needs_info}{model_suffix(model)} -->"
+
+
 def _fix_pr(runner, pr, wt, fixer, source, feedback, head="", *, owner_triggered=False):
     from . import advisor
 
@@ -2298,6 +2326,7 @@ def _fix_pr(runner, pr, wt, fixer, source, feedback, head="", *, owner_triggered
     if waiting_task is not None:
         task = waiting_task["continuation"]
         runner.last_fixer = task["fixer"]
+        runner.adopt_discard(task)
         runner.push_feedback = task["feedback"] or None
         # The review loop can resume metadata writes without reloading the worker prompt.
         runner.retry_context = task.get("retry_context", runner.retry_context)

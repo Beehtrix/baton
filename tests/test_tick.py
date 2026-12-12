@@ -706,6 +706,30 @@ def test_scanner_labels_alone_never_make_a_candidate(ctx, monkeypatch, author):
     assert ctx.make().next_issue() == ""
 
 
+@pytest.mark.parametrize("fix_marker, note_marker", [
+    ("<!-- baton-fix by=claude -->", "<!-- baton-note by=claude -->"),
+    ("<!-- baton-fix by=claude model=m-1 -->", "<!-- baton-note by=claude model=m-1 -->")], ids=["legacy", "extended"])
+def test_recovery_bindings_ignore_runner_replies_in_either_marker_form(monkeypatch, fix_marker, note_marker):
+    from baton import recovery
+
+    monkeypatch.setattr(recovery, "issue_fingerprint", lambda wt, issue, base="": {
+        "branch": "agent/issue-7", "clean": True, "local_head": "abc"})
+    payload = {"title": "T", "body": "B", "comments": [{"body": "owner words"}]}
+    with_note = {**payload, "comments": [*payload["comments"], {"body": f"{note_marker}\nstopped"}]}
+    assert dev.issue_binding("/wt", "7", "agent/issue-7", with_note) == dev.issue_binding("/wt", "7", "agent/issue-7", payload)
+
+    pr = {"labels": [], "headRefName": "b", "headRefOid": "h", "baseRefName": "main", "reviews": [],
+          "comments": [{"body": "owner words"}]}
+    monkeypatch.setattr(recovery, "pr_fingerprint", lambda *a, **k: {
+        "clean": True, "branch": "b", "local_head": "l", "remote_head": "h", "base": "main"})
+    monkeypatch.setattr(recovery, "pr_evidence", lambda data: "evidence")
+    states = []
+    for data in (pr, {**pr, "comments": [*pr["comments"], {"body": f"{fix_marker}\nfixed"}]}):
+        monkeypatch.setattr(recovery, "open_pr_head", lambda number, seen, data=data: data)
+        states.append(recovery.worker_state("/wt", 5))
+    assert states[0].current["feedback"] == states[1].current["feedback"]
+
+
 @pytest.mark.parametrize("force, bound", [("", False), ("8", False), ("7", True)])
 def test_an_unlabelled_finding_is_bound_only_by_a_manual_run_on_it(ctx, monkeypatch, force, bound):
     """So a scheduled recovery retry of a finding without ready-for-agent does not run."""

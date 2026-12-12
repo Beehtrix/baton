@@ -10,6 +10,7 @@ import subprocess
 import pytest
 
 from baton import base_note, fix
+from conftest import push_outage
 from test_fix import (  # noqa: F401  (fixtures)
     BODY, COMPLETE, EXEC, PR, _TASK_REPLY, _flaky_edits, advance_main, assert_writer_base, body_edits,
     commit_script, fix_worktree, forget_writer_record, grok_plan, move_main, refused, run, section, sh,
@@ -400,21 +401,17 @@ def test_a_grok_run_with_no_commit_posts_one_discard_comment(run, monkeypatch):
     assert sum("baton-description-discarded" in c for c in run.comments()) == 1
 
 
-def test_a_transient_fix_push_defers_then_recovers_without_a_second_worker(run, monkeypatch):
+@pytest.fixture
+def deferred_push(monkeypatch):
+    """A clock and a fix push that is transiently refused until the clock reaches 1_060."""
+    return push_outage(monkeypatch, fix)
+
+
+def test_a_transient_fix_push_defers_then_recovers_without_a_second_worker(run, deferred_push):
     """fix_push_failed: no early replay, one worker, landed after 60s (#151)."""
-    from baton import common, handoff, session
+    from baton import handoff, session
 
-    clock = {"now": 1_000}
-    monkeypatch.setattr(handoff, "clock", lambda: clock["now"])
-    pushes, real = [], common.push
-
-    def flaky(wt, ref, *, upstream=False, signoff=False):
-        pushes.append(clock["now"])
-        if clock["now"] < 1_060:
-            return common.PushResult(False, transient=True, detail="connection refused")
-        return real(wt, ref, upstream=upstream, signoff=signoff)
-
-    monkeypatch.setattr(fix, "push", flaky)
+    clock, pushes = deferred_push
     run.agent({})
     assert run.fix()["rc"] == 75
     assert len(run.agent_calls) == 1 and not run.labelled() and not run.pushed()
@@ -430,6 +427,38 @@ def test_a_transient_fix_push_defers_then_recovers_without_a_second_worker(run, 
     assert len(run.agent_calls) == 1 and run.pushed()
     assert 1_000 in pushes and 1_060 in pushes
     assert handoff.load_retry(env, "419", "fix_push_failed", str(PR)) is None
+
+
+@pytest.mark.parametrize("switched", [False, True], ids=["same-vendor", "verification-switched-vendor"])
+@pytest.mark.parametrize("legacy", [False, True], ids=["attributed", "legacy-record"])
+def test_a_discard_posted_after_a_deferred_push_names_the_original_run(run, monkeypatch, deferred_push, switched, legacy):
+    from baton import handoff, session
+
+    clock, _ = deferred_push
+    if switched:   # verification recovery hands the fix to another vendor before the push is saved
+        monkeypatch.setattr(fix.Runner, "verify", lambda self, *a, **k: setattr(self, "verified_base", "origin/main") or (1, "lint broke", 0))
+        monkeypatch.setattr(fix.Runner, "recover", lambda self, *a, **k: ("retry", "grok", 1))
+        monkeypatch.setattr(fix.Runner, "verify_retry", lambda self, *a, **k: (0, "", 1))
+    run.fake_gh.set(body=BODY, headRefName="cursor/issue-419")
+    bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
+    run.agent({"description": bad, "model": "m-orig"})
+    assert run.fix()["rc"] == 75
+    assert not [c for c in run.comments() if "baton-description-discarded" in c]
+    if legacy:   # a record saved before the attribution existed
+        env = session.resolve()
+        saved = handoff.load_retry(env, "419", "fix_push_failed", str(PR))
+        for key in ("description_by", "description_model"):
+            saved["continuation"].pop(key)
+        handoff.restore_retry(env, "419", "fix_push_failed", str(PR), saved)
+        handoff.atomic_json(handoff.waiting_path(env, "419", "fix_push_failed", str(PR)),
+                            {"episode": "419", "item": str(PR), "reason": "fix_push_failed",
+                             "continuation": saved["continuation"]})
+    clock["now"] = 1_060
+    assert run.fix()["rc"] == 0 and len(run.agent_calls) == 1
+    [discard] = [c for c in run.comments() if "baton-description-discarded" in c]
+    # A legacy record has no run attribution: the notice names the saved fixer (the switched vendor).
+    by, model = ("grok" if switched else "claude", "unknown") if legacy else ("claude", "m-orig")
+    assert discard.startswith(f"<!-- baton-description-discarded by={by} model={model} -->\n")
 
 
 def test_a_lost_fix_push_response_is_recognized_without_a_second_write(run, monkeypatch):
@@ -472,19 +501,7 @@ def test_an_exhausted_fix_push_hands_off_exactly_once(run, monkeypatch):
 
 def test_a_recovered_partial_push_keeps_the_original_handoff(run, monkeypatch):
     """After a partial push recovers, finish with fix_run_failed — not a second worker (#151)."""
-    from baton import common, handoff
-
-    clock = {"now": 1_000}
-    monkeypatch.setattr(handoff, "clock", lambda: clock["now"])
-    pushes, real = [], common.push
-
-    def flaky(wt, ref, *, upstream=False, signoff=False):
-        pushes.append(clock["now"])
-        if clock["now"] < 1_060:
-            return common.PushResult(False, transient=True, detail="connection refused")
-        return real(wt, ref, upstream=upstream, signoff=signoff)
-
-    monkeypatch.setattr(fix, "push", flaky)
+    clock, pushes = push_outage(monkeypatch, fix)
     run.agent({"outcome": "RESULT: failed ran out of time"})
     assert run.fix()["rc"] == 75 and not run.labelled()
     clock["now"] = 1_060

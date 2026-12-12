@@ -855,3 +855,23 @@ def gh_outage(monkeypatch, pr_helpers, match, until=1_060):
     monkeypatch.setattr(pr_helpers, "sleep", lambda *_: None)
     flaky_gh(monkeypatch, pr_helpers, clock, hits, match, until)
     return clock, hits
+
+
+def push_outage(monkeypatch, module, until=1_060):
+    """A clock and a push in MODULE transiently refused until the clock reaches UNTIL.
+
+    Freezes `handoff.clock`; returns (clock, pushes), pushes noting the clock of each push."""
+    from baton import common, handoff
+
+    clock = {"now": 1_000}
+    monkeypatch.setattr(handoff, "clock", lambda: clock["now"])
+    pushes, real = [], common.push
+
+    def flaky(wt, ref, *, upstream=False, signoff=False):
+        pushes.append(clock["now"])
+        if clock["now"] < until:
+            return common.PushResult(False, transient=True, detail="connection refused")
+        return real(wt, ref, upstream=upstream, signoff=signoff)
+
+    monkeypatch.setattr(module, "push", flaky)
+    return clock, pushes

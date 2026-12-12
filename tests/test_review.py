@@ -847,6 +847,22 @@ def test_the_nit_rule_depends_on_the_follow_up_label(gh):
         assert review.nit_rule("owner/app", issue).startswith("A nit on lines this PR adds or changes")
 
 
+@pytest.mark.parametrize("fix_marker, needs_info", [
+    ("<!-- baton-fix by=claude loop=L round=2 -->", "<!-- baton-fix by=claude loop=L round=3 outcome=needs-info -->"),
+    ("<!-- baton-fix by=claude loop=L round=2 model=m-1 -->",
+     "<!-- baton-fix by=claude loop=L round=3 outcome=needs-info model=m-1 -->")], ids=["legacy", "extended"])
+def test_fix_reply_readers_give_the_same_answer_for_both_marker_forms(fix_marker, needs_info):
+    def comment(body, at):
+        return {"author": {"login": "owner"}, "body": body, "createdAt": at}
+
+    comments = [comment(f"{fix_marker}\nanswer", "2026-10-02T00:00:00Z"),
+                comment(f"{needs_info}\nquestion", "2026-10-03T00:00:00Z")]
+    assert review.fix_replies(comments, "owner", "L", 2, 3) == ["answer"]
+    assert review.fix_replies(comments, "owner", "L", 2, 4) == ["answer", "question"]
+    assert review.fix_replies(comments, "stranger", "L", 2, 4) == []
+    assert review.ordinary_fix_cutoff(comments, "owner") == "2026-10-02T00:00:00Z"
+
+
 def test_the_owner_feedback_is_what_came_after_the_last_fix(gh):
     gh.set(comments=[
         {"user": {"login": "owner"}, "body": "old note", "created_at": "2026-10-01T00:00:00Z"},

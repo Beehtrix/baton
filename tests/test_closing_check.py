@@ -209,6 +209,7 @@ def test_a_deferred_vendor_yields_without_a_handoff(check):
 # --- the close verdicts (ADR 0021): summary, close, labels ---
 
 MARKER = "<!-- baton-closing-summary parent=7 reason={} -->"
+EXTENDED = "<!-- baton-closing-summary parent=7 reason={} by=codex model=gpt-x -->"
 
 
 def marker_comments(check):
@@ -224,7 +225,7 @@ def closes(check):
 
 
 def verdict(check, outcome, reply="All delivered."):
-    check.out.update(outcome=outcome, reply=f"{reply}\n{outcome}")   # the reply ends with its verdict line
+    check.out.update(model="gpt-x", outcome=outcome, reply=f"{reply}\n{outcome}")   # the reply ends with its verdict line
 
 
 @pytest.mark.parametrize("outcome, reason", [("SPEC: close completed", "completed"), ("SPEC: close not_planned", "not_planned")])
@@ -232,7 +233,7 @@ def test_a_close_verdict_posts_the_summary_closes_with_its_reason_then_removes_t
     verdict(check, outcome)
     assert check.run() == 80 and check.handoffs == []
     [posted] = check.gh.comments
-    assert MARKER.format(reason) in posted["body"] and "All delivered." in posted["body"]
+    assert EXTENDED.format(reason) in posted["body"] and "All delivered." in posted["body"]
     assert "First" in posted["body"] and "Second" in posted["body"] and "PR one second page" in posted["body"]
     assert "not_planned" in posted["body"] and "owner/app" in posted["body"]
     [close] = closes(check)
@@ -336,7 +337,7 @@ def test_markers_in_the_agents_summary_and_a_sub_issue_title_are_defanged(check)
     check.gh.subs = [{**SUBS[0], "title": MARKER.format("not_planned")}, SUBS[1]]
     assert check.run() == 80 and check.handoffs == []
     [posted] = check.gh.comments
-    assert posted["body"].count("<!-- baton-closing-summary") == 1 and MARKER.format("completed") in posted["body"]
+    assert posted["body"].count("<!-- baton-closing-summary") == 1 and EXTENDED.format("completed") in posted["body"]
     assert "state_reason=completed" in closes(check)[0]
 
 
@@ -405,6 +406,21 @@ def test_a_close_that_landed_with_a_failed_response_still_removes_ready_for_agen
     check.gh.close_ok = "lost"
     assert check.run() == 80 and check.handoffs == []
     assert calls(check, "issue", "edit")[0][-4:] == ["--remove-label", "ready-for-agent", "--remove-label", "agent-wip"]
+
+
+@pytest.mark.parametrize("prior", [MARKER, EXTENDED])
+def test_a_prior_summary_in_either_format_counts_and_no_second_summary_is_posted(check, prior):
+    verdict(check, "SPEC: close completed")
+    check.gh.events, check.gh.comments = [[CLOSED]], [{**NEW_SUMMARY, "body": prior.format("completed")}]
+    assert check.run() == 80 and check.handoffs == []
+    assert calls(check, "issue", "comment") == [] and "state_reason=completed" in closes(check)[0]
+
+
+def test_a_summary_with_a_malformed_model_names_unknown(check):
+    verdict(check, "SPEC: close completed")
+    check.out["model"] = "bad model"
+    assert check.run() == 80
+    assert "reason=completed by=codex model=unknown -->" in marker_comments(check)[0]["body"]
 
 
 def test_pipes_in_titles_cannot_split_the_summary_table(check):

@@ -170,7 +170,7 @@ def parse_author_marker(text, configured_vendors):
 
 def valid_model(model):
     """MODEL when it is a well-formed model name, else 'unknown'."""
-    return model if model and AUTHOR_MODEL.fullmatch(model) else "unknown"
+    return model if isinstance(model, str) and AUTHOR_MODEL.fullmatch(model) else "unknown"
 
 
 def format_author_marker(vendor, model=""):

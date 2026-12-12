@@ -204,12 +204,27 @@ def section(body, heading):
 # --- Manual checks (tests/manual-checks.sh) -------------------------------------------------
 
 def test_a_recheck_replaces_the_section_and_the_posted_reply_drops_it(run):
-    run.agent({"file": "## Must fix\n1. adopted — brand colours\n\n## Checks to verify\n- /billing: brand colour\n\nRESULT: fixed\n"})
+    run.agent({"file": "## Must fix\n1. adopted — brand colours\n\n## Checks to verify\n- /billing: brand colour\n\nRESULT: fixed\n",
+               "model": "m-fix"})
     assert run.fix()["rc"] == 0
     assert section(run.body(), "Checks to verify") == "- /billing: brand colour"
     assert section(run.body(), "What changed") == "Disabled buttons." and "- [nit] tidy copy" in run.body()
     assert "adopted — brand colours" in run.comments()[0] and "Checks to verify" not in run.comments()[0]
-    assert run.comments()[0].startswith("<!-- baton-fix by=claude -->\n")
+    assert run.comments()[0].startswith("<!-- baton-fix by=claude model=m-fix -->\n")
+
+
+@pytest.mark.parametrize("fixer", ["claude", "grok"])
+def test_a_needs_info_reply_names_the_run_that_wrote_it(run, fixer):
+    run.agent({"outcome": "RESULT: needs-info", "commit": False, "model": "m-ask",
+               "file": "1. which colour?\n\nRESULT: needs-info\n", "reply": "1. which colour?\n\nRESULT: needs-info"})
+    run.fix(fixer)
+    assert run.comments()[0].startswith(f"<!-- baton-fix by={fixer} outcome=needs-info model=m-ask -->\n")
+
+
+def test_a_fix_reply_without_a_reported_model_names_unknown(run):
+    run.agent({"file": "## Must fix\n1. adopted\n\nRESULT: fixed\n"})
+    assert run.fix()["rc"] == 0
+    assert run.comments()[0].startswith("<!-- baton-fix by=claude model=unknown -->\n")
 
 
 def test_a_missing_recheck_is_marked_so_the_gate_hands_off(run):
@@ -304,7 +319,7 @@ def test_grok_recheck_comes_from_its_reply(run):
     run.agent(grok_plan("## Must fix\n1. adopted\n\n## Checks to verify\n- /billing: tab colour\n\nRESULT: fixed"))
     assert run.fix("grok")["rc"] == 0
     assert section(run.body(), "Checks to verify") == "- /billing: tab colour"
-    assert "Checks to verify" not in run.comments()[0] and run.comments()[0].startswith("<!-- baton-fix by=grok -->")
+    assert "Checks to verify" not in run.comments()[0] and run.comments()[0].startswith("<!-- baton-fix by=grok model=unknown -->")
 
 
 def test_a_description_request_github_refuses_defers_and_resumes_without_an_agent(run, monkeypatch):

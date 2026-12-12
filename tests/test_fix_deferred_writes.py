@@ -148,8 +148,22 @@ def test_a_deferred_grok_task_write_still_pushes_its_commit(run, monkeypatch):
     assert_writer_base(run, main)
 
 
+def _strip_attribution(run):
+    """Drop the attribution keys from every saved fix record, as records saved before it existed."""
+    for path in (run.root / "state").glob("handoff-*-fix_*_failed.json"):
+        record = json.loads(path.read_text())
+        continuation = record["continuation"]
+        continuation.pop("description_by", None), continuation.pop("description_model", None)
+        resume = continuation.get("resume")
+        if resume is not None:
+            resume.pop("run_by", None), resume.pop("run_model", None)
+            resume["model"] = ""
+        path.write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["attributed", "legacy-record"])
 @pytest.mark.parametrize("fixer", ["claude", "grok"])
-def test_a_discard_survives_deferred_task_and_checks_writes(run, monkeypatch, fixer):
+def test_a_discard_survives_deferred_task_and_checks_writes(run, monkeypatch, fixer, legacy):
     import subprocess
 
     clock, _ = _flaky_edits(monkeypatch)
@@ -166,24 +180,56 @@ def test_a_discard_survives_deferred_task_and_checks_writes(run, monkeypatch, fi
     bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
     checks = "## Checks to verify\n- /billing: brand colour\n"
     if fixer == "grok":
-        run.agent(grok_plan(f"TASK: complete\n{checks}\nRESULT: fixed", request=bad, commit=False))
+        run.agent(grok_plan(f"TASK: complete\n{checks}\nRESULT: fixed", request=bad, commit=False, model="m-orig"))
     else:
-        run.agent({**_TASK_REPLY, "file": checks, "description": bad, "commit": False})
+        run.agent({**_TASK_REPLY, "file": checks, "description": bad, "commit": False, "model": "m-orig"})
     assert run.fix(fixer)["rc"] == 75
     assert run.body() == BODY
+    if legacy:
+        _strip_attribution(run)
     clock["now"] = 1_060
     assert run.fix(fixer)["rc"] == 75
     assert "completion=complete" in run.body()
     assert section(run.body(), "Checks to verify") == "none"
     assert not any("baton-description-discarded" in c for c in run.comments())
+    if legacy:   # the checks continuation saved by the second tick is a legacy record too
+        _strip_attribution(run)
 
     clock["now"] = 1_120
     assert run.fix(fixer)["rc"] == 0
     assert section(run.body(), "Checks to verify") == "- /billing: brand colour"
-    assert sum("baton-description-discarded" in c for c in run.comments()) == 1
+    [discard] = [c for c in run.comments() if "baton-description-discarded" in c]
+    assert discard.startswith(f"<!-- baton-description-discarded by={fixer} model={'unknown' if legacy else 'm-orig'} -->\n")
     assert len(run.agent_calls) == 1
     assert not list((run.root / "state").glob("handoff-*-fix_*_failed.json"))
     assert not (run.root / "state" / f"grok-fix-task-{PR}").exists()
+
+
+@pytest.mark.parametrize("model, saved, expected", [
+    ("m-orig", None, "m-orig"),
+    ("grok-4.7\nextra", None, "unknown"),   # a malformed model must not change on re-entry
+    ("m-orig", 3, "unknown"),                # a legacy request saved before attribution existed
+])
+def test_a_saved_task_request_keeps_the_original_runs_model_for_a_discard_on_re_entry(run, monkeypatch, model, saved, expected):
+    run.fake_gh.set(body=BODY, headRefName="cursor/issue-419")
+    bad = "Task completion: partial\nTask completion: complete\n\n## What changed\nNope.\n"
+    run.agent(grok_plan("TASK: complete\nRESULT: fixed", request=bad, commit=False, model=model))
+    real = fix.Runner.write_description
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("crashed before the description was applied")
+
+    monkeypatch.setattr(fix.Runner, "write_description", crash)
+    with pytest.raises(RuntimeError):
+        run.fix("grok")
+    monkeypatch.setattr(fix.Runner, "write_description", real)
+    if saved:
+        task = run.root / "state" / f"grok-fix-task-{PR}"
+        task.write_text("\n".join(task.read_text().split("\n")[:saved]) + "\n")
+    run.agent()   # a second agent call would fail the run
+    assert run.fix("grok")["rc"] == 0 and len(run.agent_calls) == 1
+    [discard] = [c for c in run.comments() if "baton-description-discarded" in c]
+    assert discard.startswith(f"<!-- baton-description-discarded by=grok model={expected} -->\n")
 
 
 @pytest.mark.parametrize("operation", ["task", "checks"])

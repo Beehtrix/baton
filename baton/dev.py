@@ -16,7 +16,7 @@ import time
 
 from . import advisor, after_merge, agents, base_note, baseline, checks as check_section, discard, dispatch, fix, handoff as owner_handoff, md, names, pr as pr_helpers, pr_contract, prompts, recovery, restart, scratch, spec, tiers, vendors
 from . import intake, recovery_step
-from .common import Deferred, MAINTENANCE_PREFIX, PROFILE_MARKER, RestoreFailed, Resume, child_env, defang_markers, git, push
+from .common import Deferred, MAINTENANCE_PREFIX, PROFILE_MARKER, RestoreFailed, Resume, child_env, defang_markers, git, model_suffix, push
 
 REPLY_CAP = 60000
 INTERRUPTED_RESUME_NOTE = ("Continue the interrupted turn under the instructions already given. Finish the task, "
@@ -534,7 +534,7 @@ def run_dev_worker(tick, issue, dev_vendor, wt, branch, body, base, plan, payloa
     if fail:
         reply = "\n".join(line for line in defang_markers(out.get("reply") or "").split("\n") if not line.startswith("RESULT: "))
         pr_helpers.gh("issue", "comment", issue, "-R", tick.gh_repo, "--body",
-                      f"<!-- baton-note by={dev_vendor} -->\n{dev_vendor} stopped: {fail}\n\n{reply[:REPLY_CAP]}")
+                      f"<!-- baton-note by={dev_vendor}{model_suffix(out.get('model'))} -->\n{dev_vendor} stopped: {fail}\n\n{reply[:REPLY_CAP]}")
     return fail, outcome, out
 
 

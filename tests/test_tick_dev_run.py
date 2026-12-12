@@ -173,7 +173,7 @@ def test_codex_dev_stop_reply_keeps_a_quoted_marker_defanged(devrun, monkeypatch
     codex_dev(devrun, monkeypatch, f"{STOP_QUOTE}\nRESULT: blocked no plan\n")
     comment, = devrun.gh.ran("issue", "comment", "300")
     body = body_of(comment)
-    assert body.startswith(f"{common.MARKER_PREFIX}note by=codex -->\ncodex stopped: ")
+    assert body.startswith(f"{common.MARKER_PREFIX}note by=codex model=unknown -->\ncodex stopped: ")
     assert_quote_defanged(body, STOP_QUOTE)
 
 
@@ -641,6 +641,6 @@ def test_a_run_that_is_not_ready_goes_to_the_owner(devrun, step, reason):
     t, rc = devrun.go()
     assert rc == 80 and not devrun.gh.ran("pr", "create")
     note, = [c for c in devrun.gh.ran("issue", "comment")]
-    assert body_of(note).startswith("<!-- baton-note by=codex -->\ncodex stopped: ") and reason in body_of(note)
+    assert body_of(note).startswith("<!-- baton-note by=codex model=gpt-x -->\ncodex stopped: ") and reason in body_of(note)
     assert devrun.gh.ran("issue", "edit", "300", "-R", "owner/app", "--remove-label", "agent-wip", "--add-label", "ready-for-human")
     assert "#300: codex stopped" in devrun.log()

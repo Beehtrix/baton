@@ -11,7 +11,7 @@ import subprocess
 from conftest import fake_agent_run
 import pytest
 
-from baton import agents, discard, dispatch, fix, fix_interrupt, handoff, restart, tick
+from baton import agents, discard, dispatch, fix, fix_interrupt, handoff, restart, scratch, session, tick
 from baton.common import Resume
 from test_fix import PR, fix_worktree, sh  # noqa: F401
 from test_tick import ctx, env  # noqa: F401
@@ -51,11 +51,13 @@ def prod(fix_worktree, monkeypatch):  # noqa: F811
             (Path(req.cwd) / f"c{len(run.requests)}.txt").write_text("x\n")
             sh(req.cwd, "git", "add", "-A")
             sh(req.cwd, "git", "commit", "-q", "-m", "fix")
+        if step.get("file"):   # the reply file the fix prompt names
+            Path(scratch.path(session.resolve().dirs, "fix", PR)).write_text(step["file"])
         Path(req.log).parent.mkdir(parents=True, exist_ok=True)
         Path(req.log).write_text("{}\n")
         return agents.RunResult(
             status=step["status"], outcome=step["outcome"], reply=step["reply"], usage="", log=str(req.log),
-            rc=step["rc"], killed=step.get("killed", False), cooldown_until=None, summary="", model="m",
+            rc=step["rc"], killed=step.get("killed", False), cooldown_until=None, summary="", model=step.get("model", "m"),
             no_result_line=step.get("no_result_line", False),
             resume=Resume("s1", "m") if step.get("session") else None)
 
@@ -83,8 +85,12 @@ def worktree_git(monkeypatch, root):
 
 
 def test_an_interrupted_run_is_resumed_once_and_a_result_line_continues_the_fix(prod):
-    prod.script = [interrupted(), ok()]
+    resumed = {**ok(), "model": "m-resumed", "file": "## Must fix\n1. adopted — done\n\nRESULT: fixed\n"}
+    prod.script = [interrupted(), resumed]
     assert prod.fix()["rc"] == 0
+    posted = [c[c.index("--body") + 1] for c in prod.fake_gh.calls() if c[:2] == ["pr", "comment"]]
+    assert posted, "no comments"
+    assert any(p.startswith("<!-- baton-fix ") and " model=m-resumed -->" in p.split("\n")[0] for p in posted)
     first, second = prod.requests
     assert not first.resume and second.resume.session_id == "s1" and second.model == "m"
     assert prod.slept == [handoff.DELAYS[0]]

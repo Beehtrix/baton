@@ -12,13 +12,13 @@ import json
 import re
 
 from . import dispatch, eligibility, git_retry, handoff as owner_handoff, notify, pr as pr_helpers, prompts, review
-from .common import Deferred, defang_markers, defang_value, last_line
+from .common import MARKER_VENDOR, MODEL_FIELD, Deferred, defang_markers, defang_value, last_line, model_suffix
 
 GITHUB = "github"    # the "vendor" of a deferral caused by an unreadable read
 WORKTREE = "closing-{issue}"
 REASONS = {"SPEC: close completed": "completed", "SPEC: close not_planned": "not_planned"}
-MARKER = "<!-- baton-closing-summary parent={issue} reason={reason} -->"
-MARKER_RE = re.compile(r"<!-- baton-closing-summary parent=(\d+) reason=(completed|not_planned) -->")
+MARKER = "<!-- baton-closing-summary parent={issue} reason={reason} by={vendor}{model} -->"
+MARKER_RE = re.compile(rf"<!-- baton-closing-summary parent=(\d+) reason=(completed|not_planned)(?: by={MARKER_VENDOR}{MODEL_FIELD})? -->")
 CLOSING_PRS = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -181,14 +181,14 @@ def counting_reasons(repo, issue):
     return reasons
 
 
-def summary_comment(issue, reason, reply, rows):
+def summary_comment(issue, reason, reply, rows, vendor, model):
     """The comment the runner posts: the agent's summary and the sub-issue table, both defanged, then the
-    runner's own marker."""
+    runner's own marker naming the run that wrote the summary."""
     table = ["| Sub-issue | Title | state_reason | Closing PRs |", "| --- | --- | --- | --- |"]
     for row in rows:
         prs = cell("; ".join(pr_items(row["prs"]))) if row["prs"] else "none"
         table.append(f'| {cell(row["repo"])}#{row["number"]} | {cell(row["title"])} | {cell(row["state_reason"])} | {prs} |')
-    return f"{defang_markers(reply)}\n\n" + "\n".join(table) + "\n\n" + MARKER.format(issue=issue, reason=reason)
+    return f"{defang_markers(reply)}\n\n" + "\n".join(table) + "\n\n" + MARKER.format(issue=issue, reason=reason, vendor=vendor, model=model_suffix(model))
 
 
 def confirmed_closed(tick, issue, reason):
@@ -196,7 +196,7 @@ def confirmed_closed(tick, issue, reason):
     return isinstance(data, dict) and data.get("state") == "closed" and data.get("state_reason") == reason
 
 
-def close(tick, issue, outcome, reply, rows):
+def close(tick, issue, outcome, reply, rows, vendor, model):
     """Act on a close verdict: the summary once, then the close, then the labels. Returns the owner's
     handoff text when the verdict cannot be acted on, else None; Deferred when a read is incomplete."""
     reason = REASONS[outcome]
@@ -208,7 +208,7 @@ def close(tick, issue, outcome, reply, rows):
     if not reasons:
         # Sent once: the shared wrapper's resend, after its own lookup misses a landed comment, would post a
         # second summary, so a lost response is settled by the paginated read-back below.
-        pr_helpers.gh("issue", "comment", issue, "-R", tick.gh_repo, "--body", summary_comment(issue, reason, reply, rows),
+        pr_helpers.gh("issue", "comment", issue, "-R", tick.gh_repo, "--body", summary_comment(issue, reason, reply, rows, vendor, model),
                       repeat=lambda result: False)
         reasons = counting_reasons(tick.gh_repo, issue)
         if not reasons:
@@ -269,7 +269,7 @@ def run(tick, issue):
         outcome = f"{outcome} (not the end of the reply)"   # an adapter may find a verdict inside prose
     if outcome in REASONS:
         notify.log(f"#{issue}: closing check verdict: {outcome}")
-        why = close(tick, issue, outcome, reply, rows)
+        why = close(tick, issue, outcome, reply, rows, vendor, out.get("model"))
         if why is None:
             return 80
     elif outcome == "SPEC: handoff":

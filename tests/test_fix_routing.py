@@ -86,7 +86,7 @@ def test_fix_templates_come_from_the_adapter(run, monkeypatch, fixer, template_l
         assert run.agent_calls[0][3] == output
         assert f"pr-{PR}-description.md" in prompt
         assert f"{output}.body" in prompt
-    assert run.comments()[0].startswith(f"<!-- baton-fix by={fixer} -->")
+    assert run.comments()[0].startswith(f"<!-- baton-fix by={fixer} model=unknown -->")
 
 
 @pytest.mark.parametrize("fixer,ref,prefix", [("grok", "HEAD", "Grok "), ("claude", "HEAD", "")])
@@ -198,7 +198,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "model": "stub-1", "r
     assert run.fix("stub")["rc"] == 75
     assert replacement not in run.body()
     assert calls.read_text().splitlines() == ["stub-agent"]
-    assert run.comments()[0].startswith("<!-- baton-fix by=stub -->")
+    assert run.comments()[0].startswith("<!-- baton-fix by=stub model=stub-1 -->")
 
     clock["now"] = 1_060
     assert run.fix("stub")["rc"] == 0
