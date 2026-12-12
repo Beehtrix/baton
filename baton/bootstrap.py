@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 from . import session
-from .config import ConfigError, default_config_path, load
+from .config import ConfigError, check_app_key, default_config_path, load
 from .initialization import prepare
 
 
@@ -43,6 +43,8 @@ def main(argv=None):
         return 2
     try:
         config = load(args.config)
+        if args.validate:
+            check_app_key(config)
         if args.chain < 0 or args.chain > config.scheduling.chain_max:
             raise ConfigError('chain count outside configured bounds')
         if args.repo:

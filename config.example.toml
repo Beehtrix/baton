@@ -87,6 +87,16 @@ poll_seconds = 60
 # max_age_days = 90               # per-run logs and artifacts older than this are removed
 # max_total_bytes = 5000000000    # the oldest runs go first until logs/ is within this size (5 GB)
 
+# Optional (ADR 0047): the GitHub App the runner will act as. Until #889 it is offline setup only:
+# `python -m baton --validate` checks it, and no runner command uses it. key_file is an unencrypted RSA
+# private key, mode 0600, outside the clones and wt_root trees. installation_id is optional; when set,
+# the installation GitHub reports for a repository must match it.
+# [github_app]
+# app_id = 123456
+# key_file = "~/.config/baton/github-app.pem"
+# bot_login = "baton-runner[bot]"
+# installation_id = 7654321
+
 [[repos]]
 # A repository the runner works on, one [[repos]] entry each; the runner takes them in turn.
 # Its conventions (tests, CI, commit style) are in its own AGENTS.md. This entry is an example:

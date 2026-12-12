@@ -14,7 +14,7 @@ import sys
 import tomllib
 from typing import get_type_hints
 
-from . import agents
+from . import agents, github_app
 from .analyst_models import approved_model
 
 
@@ -312,6 +312,16 @@ class Advisor:
 
 
 @dataclass(frozen=True)
+class GitHubApp:
+    """Optional (#882, ADR 0047): the GitHub App the runner will act as. Offline setup only until #889:
+    `--validate` checks it and baton.github_app can mint from it, but no GitHub caller uses it yet."""
+    app_id: int
+    key_file: Path
+    bot_login: str
+    installation_id: int | None = None
+
+
+@dataclass(frozen=True)
 class Serve:
     """The resident supervisor (ADR 0011): how often it looks, and how long a finished or idle
     repository waits."""
@@ -381,6 +391,7 @@ class Config:
     advisor: Advisor = Advisor(env_file=None)
     serve: Serve = Serve()
     log_retention: LogRetention = LogRetention()
+    github_app: GitHubApp | None = None
     # Resolved ANALYST_ALIAS of each retrospective-capable adapter without a model_<id> setting.
     analyst_models: Pairs = ()
 
@@ -443,7 +454,7 @@ SECTIONS = {"paths": Paths, "scheduling": Scheduling, "models": ModelSettings,
             "quota": QuotaSettings, "environment": Environment}
 # Integrations a runner may go without (#328): no section, no integration.
 OPTIONAL = {"linear": Linear, "telegram": Telegram, "retrospectives": Retrospectives, "advisor": Advisor,
-            "serve": Serve, "log_retention": LogRetention}
+            "serve": Serve, "log_retention": LogRetention, "github_app": GitHubApp}
 VENDORS = frozenset(agents.ADAPTERS)
 ROLES = {"dev", "reviewer", "fixer", "screenshot_reviewer", "spec_reviewer", "reviser", "retrospective", "scan"}
 MOVED_QUOTA = {
@@ -792,7 +803,7 @@ def load(path: str | Path, *, home: Path | None = None) -> Config:
     required = set(SECTIONS) | {"repos", "preferences", "vendors"}
     if not required <= data.keys() or data.keys() - required - OPTIONAL.keys():
         raise ConfigError("configuration sections do not match the schema (paths, scheduling, repos, vendors, models, "
-                          "quota, environment, preferences; optional: linear, telegram, retrospectives, advisor, serve, log_retention)")
+                          "quota, environment, preferences; optional: linear, telegram, retrospectives, advisor, serve, log_retention, github_app)")
     models = data["models"]
     if not isinstance(models, dict):
         raise ConfigError("models: expected a table")
@@ -916,6 +927,8 @@ def load(path: str | Path, *, home: Path | None = None) -> Config:
         raise ConfigError('retrospectives: deadline/character limits exceed Stage 1 bounds')
     if config.serve.poll_seconds < 10:
         raise ConfigError('serve.poll_seconds: expected at least 10')
+    if config.github_app and not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\[bot\]', config.github_app.bot_login):
+        raise ConfigError('github_app.bot_login: expected <slug>[bot]')
     for vendor in vendors:
         if agents.ADAPTERS[vendor.adapter].REQUIRES_CACHE_DIRS:
             for cache in (config.environment.gocache, config.environment.gomodcache,
@@ -961,12 +974,21 @@ def _check_repo(repo):
             raise ConfigError(f'repos.{key}: expected globs relative to the repository root')
 
 
+def check_app_key(config):
+    """Offline check of the App key file (--validate only; load itself runs no subprocess)."""
+    if config.github_app:
+        try:
+            github_app.check_key(config.github_app.key_file, (config.paths.clones, config.paths.wt_root))
+        except github_app.GitHubAppError as error:
+            raise ConfigError(str(error)) from None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Validate runner TOML without running initialization or agents')
     parser.add_argument('--config', type=Path, default=default_config_path())
     args = parser.parse_args(argv)
     try:
-        load(args.config)
+        check_app_key(load(args.config))
     except ConfigError as error:
         print(f'Invalid configuration: {error}', file=sys.stderr)
         return 2
