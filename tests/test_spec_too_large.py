@@ -42,10 +42,14 @@ def test_the_review_prompt_offers_too_large_and_no_split(loop):
         assert not Path(loop.env["SELF_DIR"], gone).exists()
 
 
+RAW_QUOTE = "### Too large\nIt quotes " + "<!-- " + "baton-x -->" + " inline.\n\nSPEC: too-large"
+
+
+@pytest.mark.parametrize("reply", [REPLY, RAW_QUOTE], ids=["plain", "raw-quote"])
 @pytest.mark.parametrize("script", [[], "last"], ids=["round-1", "last-round"])
-def test_a_too_large_review_posts_one_marked_comment_and_hands_off(loop, spec_handoffs, script):
+def test_a_too_large_review_posts_one_marked_comment_and_hands_off(loop, spec_handoffs, script, reply):
     seed(loop)
-    loop.script = [*(last_round(loop) if script else []), too_large()]
+    loop.script = [*(last_round(loop) if script else []), too_large(reply)]
     assert loop.run() is False
     comment = reviews(loop)[-1]
     first, second, *_ = comment.split("\n")

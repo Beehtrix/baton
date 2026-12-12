@@ -28,7 +28,7 @@ import time
 import uuid
 
 from . import agents, base_note, baseline, design_findings, dispatch, e2e_gate, hooks as telemetry, md, notify, pick, pr as pr_helpers, pr_contract, prompts, recovery, restart, scratch, tiers, vendors, verify_report
-from .common import Deferred, Exhausted, RestoreFailed, changed, child_env, git, git_result, outcome_line, push, strip_markers
+from .common import Deferred, Exhausted, RestoreFailed, changed, child_env, git, git_result, outcome_line, push
 
 REPLY_CAP = 60000
 PARTIAL_NOTE_CAP = 1000   # of a cut-off reply, in the handoff note
@@ -1332,7 +1332,7 @@ class Runner:
             branch = current.get("headRefName", "")
             if not want and original_completion == "partial" and not pr_contract.task_pr(before, branch):
                 # An owner `Refs #N` branch stays a non-task PR: no baton-task marker is published.
-                prepared = strip_markers(prepared).lstrip("\n")
+                prepared = pr_contract.MARKER.sub("", prepared, count=1).lstrip("\n")
         except ValueError as error:
             pr_helpers.remove_body_request(path)
             return 0, False, str(error), False, True

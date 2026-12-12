@@ -557,6 +557,7 @@ def test_a_quota_pause_defers_with_the_vendor_and_reason(run):
 
 OWNER_BODY = "Refs #419\n\n## What changed\nOld text.\n\n## Checks to verify\nnone\n"
 OWNER_TEXT = "## What changed\nNew text.\n\n## Checks to verify\nnone\n"
+OWNER_QUOTED = OWNER_TEXT.replace("New text.", "New text, quoting " + "<!-- " + "baton-x -->" + " inline.")
 REVISED = "## What changed\nRevised.\n\n## Checks to verify\nnone\n"
 
 
@@ -645,10 +646,11 @@ def test_a_saved_write_from_partial_to_a_complete_body_still_lands(run, gh, monk
 def test_a_description_edit_on_an_owner_refs_branch_carries_no_task_marker(run, gh, fixer):
     from baton import pr_contract
     gh.set(body=OWNER_BODY, headRefName="owner-branch")
-    run.agent(grok_plan("RESULT: fixed", request=OWNER_TEXT, commit=False) if fixer == "grok"
-              else {**CHECKED, "description": OWNER_TEXT, "reply": "RESULT: fixed\n", "commit": False})
-    assert run.fix(fixer)["rc"] == 0 and "New text." in run.body()
+    run.agent(grok_plan("RESULT: fixed", request=OWNER_QUOTED, commit=False) if fixer == "grok"
+              else {**CHECKED, "description": OWNER_QUOTED, "reply": "RESULT: fixed\n", "commit": False})
+    assert run.fix(fixer)["rc"] == 0 and "New text, quoting" in run.body()
     assert "baton-task" not in run.body() and run.body().startswith("Refs #419")
+    assert "quoting <!-- baton\u200b-x --> inline" in run.body()
     live = {"body": run.body(), "headRefName": "owner-branch"}
     assert pr_contract.relation(live) == ("419", "partial") and not pr_contract.partial_task(run.body(), "owner-branch")
 

@@ -272,10 +272,10 @@ def defang_value(value):
 def outcome_line(text, kinds):
     """The last `KIND: ...` line of an agent's final message (marker lines removed)."""
     found = ""
-    pattern = re.compile(rf"(?:{'|'.join(kinds)}): .*")
-    for line in strip_markers(text).split("\n"):
-        if m := pattern.search(line):
-            found = m.group(0)
+    pattern = re.compile(rf"\s*((?:{'|'.join(kinds)}): .*)")
+    for line in defang_markers(text).split("\n"):
+        if m := pattern.match(line):
+            found = m.group(1)
     return found
 
 
@@ -293,7 +293,7 @@ CANNOT_START = "baton: cannot start"
 
 def has_result_line(text):
     """True when a line of TEXT itself is a `RESULT:` or `SPEC:` line, not prose that mentions one (#435)."""
-    return any(RESULT_LINE.match(line) for line in strip_markers(text).split("\n"))
+    return any(RESULT_LINE.match(line) for line in defang_markers(text).split("\n"))
 
 
 def events(text):

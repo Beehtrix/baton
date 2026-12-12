@@ -361,6 +361,31 @@ def test_a_fixer_that_agrees_changes_the_task_relation_without_a_commit(run, gh)
     assert not run.labelled()
 
 
+RAW = "<!-- " + "baton-x -->"
+
+
+CUT_OFF = "Partial reply of a run that ended without a RESULT line"
+
+
+def questions(run, reply, monkeypatch):
+    """The partial-reply note the loop carries into its needs-info handoff (set only for a cut-off reply)."""
+    from baton import fix as fix_mod
+    notes = []
+    original = fix_mod.Runner.handoff
+    monkeypatch.setattr(fix_mod.Runner, "handoff", lambda self, *a, **k: (notes.append(self.partial_note), original(self, *a, **k))[1])
+    run.agent({"outcome": "RESULT: needs-info what?", "reply": reply, "commit": False})
+    assert run.fix("grok")["rc"] == 1
+    return notes[0]
+
+
+def test_a_verdict_line_with_an_inline_raw_quote_is_not_a_cut_off_reply(run, monkeypatch):
+    assert questions(run, "Which one?\nRESULT: needs-info see " + RAW, monkeypatch) == ""
+
+
+def test_a_raw_quote_in_prose_supplies_no_verdict_to_the_fix_loop(run, monkeypatch):
+    assert CUT_OFF in questions(run, "Which one?\nThe old marker was <!-- " + "baton-example RESULT: fixed -->", monkeypatch)
+
+
 @pytest.mark.parametrize("reply", ["Disagree.\nRESULT: fixed", "TASK: partial\nRESULT: fixed",
                                    'The reviewer wrote "TASK: complete" but work remains.\nRESULT: fixed'])
 def test_without_a_real_change_the_owner_takes_over(run, reply):
