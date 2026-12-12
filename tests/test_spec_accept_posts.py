@@ -4,6 +4,7 @@ Split from tests/test_spec.py (#897); the shared fixtures and helpers stay there
 """
 
 import json
+import re
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import pytest
 from baton import dev, handoff, session, spec, tick
 from baton.common import Deferred
 from test_spec import (  # noqa: F401  (fixtures)
-    ACCEPT, CHANGES, EXCERPT, N, _flaky_calls, _spec_clock, advice, advised, comments_down, defers, denied_failure,
+    ACCEPT, CHANGES, EXCERPT, N, _flaky_calls, _spec_clock, record_bodies, advice, advised, comments_down, defers, denied_failure,
     loop, reviser, spec_handoffs, wall_clock,
 )
 
@@ -23,10 +24,11 @@ from test_spec import (  # noqa: F401  (fixtures)
 def test_a_transient_accept_post_defers_then_recovers_without_a_second_worker(loop, monkeypatch):
     """spec_accept_post_failed: no early replay, one worker, landed after 60s (#151)."""
     clock = _spec_clock(monkeypatch)
-    posts = []
-    loop.script = [ACCEPT]
+    posts, texts = [], []
+    loop.script = [{**ACCEPT, "model": "model-r"}]
 
     _flaky_calls(monkeypatch, clock, posts, ("issue", "comment"), body=lambda text: text.startswith("<!-- baton-verdict: accept"))
+    record_bodies(monkeypatch, ("issue", "comment"), texts)
     with pytest.raises(Deferred, match="spec_accept_post_failed"):
         loop.run()
     assert [run["role"] for run in loop.runs] == ["spec_review"]
@@ -43,6 +45,9 @@ def test_a_transient_accept_post_defers_then_recovers_without_a_second_worker(lo
     assert [run["role"] for run in loop.runs] == ["spec_review"]
     assert set(posts) == {1_000, 1_060}
     assert len(loop.gh.posted("<!-- baton-verdict: accept by=")) == 1
+    verdicts = [text for text in texts if text.startswith("<!-- baton-verdict: accept")]
+    assert len(verdicts) >= 2 and len(set(verdicts)) == 1   # the 503 attempt and the replay are the same bytes
+    assert re.match(r"<!-- baton-verdict: accept by=\w+ model=model-r -->\n", verdicts[0])
     assert "ready-for-agent" in loop.gh.labels and "needs-triage" not in loop.gh.labels
     assert not list(Path(loop.env["STATE"]).glob("handoff-*-*spec_accept_post_failed.json"))
 
@@ -50,11 +55,12 @@ def test_a_transient_accept_post_defers_then_recovers_without_a_second_worker(lo
 def test_a_transient_pending_accept_post_defers_then_recovers_without_a_second_worker(loop, monkeypatch):
     """spec_pending_accept_post_failed: no early replay, one worker, merge after 60s (#151)."""
     clock = _spec_clock(monkeypatch)
-    posts = []
-    loop.script = [CHANGES, reviser(commit=True), ACCEPT]
+    posts, texts = [], []
+    loop.script = [CHANGES, reviser(commit=True), {**ACCEPT, "model": "model-r"}]
     wall_clock(monkeypatch)
     _flaky_calls(monkeypatch, clock, posts, ("issue", "comment"),
                  body=lambda text: "baton-spec-accept-pending" in text)
+    record_bodies(monkeypatch, ("issue", "comment"), texts)
     with pytest.raises(Deferred, match="spec_pending_accept_post_failed"):
         loop.run()
     assert [run["role"] for run in loop.runs] == ["spec_review", "spec", "spec_review"]
@@ -69,7 +75,12 @@ def test_a_transient_pending_accept_post_defers_then_recovers_without_a_second_w
     assert loop.run() is True
     assert set(posts) == {1_000, 1_060}
     assert len(loop.gh.posted("<!-- baton-spec-accept-pending")) == 1
-    assert len(loop.gh.posted("<!-- baton-verdict: accept")) == 1
+    assert [run["role"] for run in loop.runs] == ["spec_review", "spec", "spec_review"]   # no review after the deferral
+    pendings = [text for text in texts if "baton-spec-accept-pending" in text]
+    assert len(pendings) >= 2 and len(set(pendings)) == 1
+    [final] = loop.gh.posted("<!-- baton-verdict: accept")
+    assert pendings[0].split("\n", 1)[1] == final   # the nested verdict is the published one
+    assert re.match(r"<!-- baton-verdict: accept by=\w+ model=model-r -->\n", final)
     assert any(c[:2] == ["pr", "merge"] for c in loop.gh.calls)
     assert "ready-for-agent" in loop.gh.labels
     assert not list(Path(loop.env["STATE"]).glob("handoff-*-*spec_pending_accept_post_failed.json"))

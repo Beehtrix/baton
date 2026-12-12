@@ -177,7 +177,7 @@ def test_claude_spec_revision_verifies_main_session_models(loop, monkeypatch, sp
     replies = loop.gh.posted("<!-- baton-spec-reply")
     if publish:
         assert "same-vendor-different-model" in replies[0]
-        assert loop.gh.body == "Goal\nRevised step\n"
+        assert loop.gh.content == "Goal\nRevised step\n"
     else:
         assert not replies
         assert loop.gh.body == "Goal\nOld step\n"

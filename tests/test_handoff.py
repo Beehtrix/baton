@@ -370,9 +370,10 @@ def test_damage_to_a_waiting_review_hands_off_once(env, monkeypatch, damage):
     assert handoff.load_retry(env, "9", reason, "3") is None
 
 
-def spec_post_binding(issue="7", *, reply=False):
+def spec_post_binding(issue="7", *, reply=False, model=""):
+    """MODEL is the ` model=M` field a newer header carries ('' for a legacy header)."""
     marker = "baton-spec-reply" if reply else "baton-spec-review"
-    body = f"<!-- {marker} round=1 by=claude -->\npoints"
+    body = f"<!-- {marker} round=1 by=claude{model} -->\npoints"
     return {"issue": issue, "pr": "", "round": 1, "reviewer": "claude", "author": "owner",
             "body": body, "digest": handoff.body_digest(body), "issue_body": "c" * 64,
             "adr_head": "", "feedback": "d" * 64, "comment_ids": [],
@@ -380,8 +381,8 @@ def spec_post_binding(issue="7", *, reply=False):
             "mode_note": "", "limit_why": "still has points", "run_id": ""}
 
 
-def accept_post_binding(issue="7", *, pending=False):
-    verdict = ("<!-- baton-verdict: accept by=claude -->\n"
+def accept_post_binding(issue="7", *, pending=False, model=""):
+    verdict = (f"<!-- baton-verdict: accept by=claude{model} -->\n"
                "## Spec review (claude), round 1: accept\n\nall good")
     if pending:
         body = f"<!-- baton-spec-accept-pending pr=77 head={'a' * 40} -->\n{verdict}"
@@ -499,6 +500,27 @@ def _as_stub(binding, key="reviewer"):
 def test_spec_bindings_validate_every_registered_vendor_and_no_other(reason, binding, key):
     assert handoff._binding_valid(reason, "1", _as_stub(binding, key)) is True
     assert handoff._binding_valid(reason, "1", {**binding, key: "nobody"}) is False
+
+
+SAVED_POSTS = [
+    ("spec_review_comment_post_failed", lambda model: spec_post_binding("1", model=model)),
+    ("spec_reply_post_failed", lambda model: spec_post_binding("1", reply=True, model=model)),
+    ("spec_accept_post_failed", lambda model: accept_post_binding("1", model=model)),
+    ("spec_pending_accept_post_failed", lambda model: accept_post_binding("1", pending=True, model=model)),
+]
+
+
+@pytest.mark.parametrize("reason, build", SAVED_POSTS)
+@pytest.mark.parametrize("model, valid", [("", True), (" model=model-r", True), (" model=bad model!", False)])
+def test_a_saved_spec_post_loads_with_or_without_the_model_field(env, monkeypatch, reason, build, model, valid):
+    monkeypatch.setattr(handoff, "clock", lambda: 1_000)
+    binding = build(model)
+    saved = handoff.prepare_retry(env, "1", reason, "1", binding)
+    if valid:
+        assert saved is not None
+        assert handoff.load_retry(env, "1", reason)["continuation"] == binding
+    else:
+        assert saved is None and handoff.load_retry(env, "1", reason) is None
 
 
 def test_description_binding_is_grok_only():

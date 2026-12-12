@@ -34,9 +34,9 @@ import sys
 import time
 
 from . import advisor, agents, checks as check_section, closing_check, design_findings, dispatch, e2e_gate, eligibility, fix, handoff as owner_handoff, hooks as telemetry, merge, notify, pick, pr as pr_helpers, prompts, recovery, review, runner_log, scratch, tiers, vendors
-from .common import (ADR_CITATION, Deferred, PROFILE_MARKER, TOO_LARGE_VERDICT, child_env, format_author_marker, git,
-                     last_line, marker_vendor as resolve_marker_vendor, MARKER_VENDOR, parse_author_marker, permission_denials, prepend_author_marker, push, push_transient,
-                     defang_markers, defang_value, strip_markers)
+from .common import (ADR_CITATION, MODEL_FIELD, Deferred, PROFILE_MARKER, TOO_LARGE_VERDICT, child_env, format_author_marker, git,
+                     last_line, marker_vendor as resolve_marker_vendor, MARKER_VENDOR, parse_author_marker, permission_denials, push, push_transient,
+                     defang_markers, defang_value, format_spec_body_marker, model_suffix, rebuild_body_metadata, strip_markers)
 from .quota import atomic_json
 
 REPLY_CAP = 60000
@@ -68,7 +68,7 @@ DENIED_NOTE_DISCARDED = ("\n\nA previous attempt at this round ended with `RESUL
 
 def denied_note(command, discarded):
     return (DENIED_NOTE_DISCARDED if discarded else DENIED_NOTE).format(command=command)
-VERDICT = re.compile(rf"<!-- baton-verdict: (accept|revise)( by=({MARKER_VENDOR}))? -->")
+VERDICT = re.compile(rf"<!-- baton-verdict: (accept|revise)( by=({MARKER_VENDOR}){MODEL_FIELD})? -->")
 
 
 def verdict_match(text):
@@ -82,7 +82,7 @@ def verdict_match(text):
 
 DECISIONS_HEADING = re.compile(r"^### Decisions for the owner\s*$", re.M)
 STATE_RE = re.compile(r"<!-- baton-spec-(?P<k>review|reply) round=(?P<r>[0-9]+)(?P<h> human)?")
-KIND_RE = r"<!-- baton-spec-%s round=[0-9]+( human)? by=(?P<v>" + MARKER_VENDOR + ") -->"
+KIND_RE = (r"<!-- baton-spec-%s round=[0-9]+( human)? by=(?P<v>" + MARKER_VENDOR + ")" + MODEL_FIELD + " -->")
 VERDICT_LINE = re.compile(r"^(SPEC|RESULT): ")
 ADVISOR_ANSWER = re.compile(
     r"^<!-- baton-advisor-answer round=(?P<r>\d+) questions=(?P<q>[0-9a-f]+) by=(?:claude|deepseek) -->")
@@ -1813,6 +1813,7 @@ class Spec:
             mode_note = self.mode_note("Review", reviewer, last_vendor, model, other_model,
                                        author_vendor=avoid_author, author_model="" if stale else marker_model)
             reply = reply_text(out["reply"])
+            review_header = f"<!-- baton-spec-review round={round} by={reviewer}{model_suffix(model)} -->"
             self.hooks.verdict("spec_review", reviewer, head, round, outcome, out["reply"] or "",
                                author_agent=telemetry_author)
             if outcome.startswith(TOO_LARGE_VERDICT) and not too_large_reply_valid(out["reply"]):
@@ -1820,7 +1821,7 @@ class Spec:
             if outcome.startswith(TOO_LARGE_VERDICT):
                 recovery.clear(self.env, self.issue, self.issue)
                 self.save_last_marker(marker_vendor, marker_model)
-                body = (f"<!-- baton-spec-review round={round} by={reviewer} -->\n{TOO_LARGE_MARKER}\n"
+                body = (f"{review_header}\n{TOO_LARGE_MARKER}\n"
                         f"## Spec review ({reviewer}), round {round}: too large\n\n{mode_note}{reply[:REPLY_CAP]}")
                 binding = self.comment_post_binding(
                     body, round, reviewer, inputs, next_step="too-large", reply=reply[:REPLY_CAP],
@@ -1833,9 +1834,9 @@ class Spec:
                 self.save_last_marker(marker_vendor, marker_model)
                 problems = self.accept_problems()
                 if not problems:
-                    return self.accept(reviewer, round, mode_note, reply, inputs)
+                    return self.accept(reviewer, model, round, mode_note, reply, inputs)
                 points = "\n".join(f"{i}. [decidable] {p}" for i, p in enumerate(problems, 1))
-                body = (f"<!-- baton-spec-review round={round} by={reviewer} -->\n"
+                body = (f"{review_header}\n"
                         f"## Spec review ({reviewer}), round {round}: accept refused by the runner\n\n"
                         f"{reviewer} accepted, but the issue body breaks the runner's rules:\n\n{points}\n\n"
                         f"{mode_note}{reply[:REPLY_CAP]}")
@@ -1849,7 +1850,7 @@ class Spec:
             if outcome.startswith("SPEC: changes"):
                 recovery.clear(self.env, self.issue, self.issue)
                 self.save_last_marker(marker_vendor, marker_model)
-                body = (f"<!-- baton-spec-review round={round} by={reviewer} -->\n"
+                body = (f"{review_header}\n"
                         f"## Spec review ({reviewer}), round {round}\n\n{mode_note}{reply[:REPLY_CAP]}")
                 binding = self.comment_post_binding(
                     body, round, reviewer, inputs, next_step="revise", reply=reply[:REPLY_CAP],
@@ -1858,7 +1859,7 @@ class Spec:
                 return self.post_comment(owner_handoff.SPEC_REVIEW_POST, binding, initial=True, context=context)
             if outcome.startswith("SPEC: reject"):
                 self.save_last_marker(marker_vendor, marker_model)
-                note = (f"<!-- baton-note by={reviewer} -->\n"
+                note = (f"<!-- baton-note by={reviewer}{model_suffix(model)} -->\n"
                         f"## Spec review ({reviewer}), round {round}: reject\n\n{reply[:REPLY_CAP]}")
 
                 def explain_reject():
@@ -1878,8 +1879,8 @@ class Spec:
             _, reviewer = retry
             attempt += 1
 
-    def accept_verdict(self, reviewer, round, mode_note, reply):
-        return (f"<!-- baton-verdict: accept by={reviewer} -->\n"
+    def accept_verdict(self, reviewer, model, round, mode_note, reply):
+        return (f"<!-- baton-verdict: accept by={reviewer}{model_suffix(model)} -->\n"
                 f"## Spec review ({reviewer}), round {round}: accept\n\n{mode_note}{reply[:REPLY_CAP]}")
 
     def read_pr_revision(self, pr, *, backoff=pr_helpers.BACKOFF):
@@ -2218,13 +2219,13 @@ class Spec:
             return self.publish_accept(publication) == "accept"
         return self.merge_adr_and_publish(publication) == "accept"
 
-    def accept(self, reviewer, round, mode_note, reply, inputs):
+    def accept(self, reviewer, model, round, mode_note, reply, inputs):
         """Merge the ADR PR when there is one, post the verdict, and make the issue runnable."""
         pr = self.pr
         if self.moved:
             mode_note = (f"Reviewed after the owner merged ADR PR #{self.moved['pr']} at "
                          f"{self.moved['head']}.\n\n{mode_note}")
-        verdict = self.accept_verdict(reviewer, round, mode_note, reply[:REPLY_CAP])
+        verdict = self.accept_verdict(reviewer, model, round, mode_note, reply[:REPLY_CAP])
         if pr:
             pending = f"<!-- baton-spec-accept-pending pr={pr} head={self.adr_head} -->\n{verdict}"
             binding = self.accept_post_binding(
@@ -2294,7 +2295,7 @@ class Spec:
         if self.pr:
             self.adr_head = git(self.wt, "rev-parse", "HEAD") or self.adr_head
         second = f"\n{AUTHOR_EDIT_MARKER}" if author_edit else ""
-        body = (f"<!-- baton-spec-reply round={round}{human} by={reviser} -->{second}\n"
+        body = (f"<!-- baton-spec-reply round={round}{human} by={reviser}{model_suffix(model)} -->{second}\n"
                 f"## Spec reply ({reviser}), round {round}\n{adr}\n{mode_note}{reply}")
         binding = self.comment_post_binding(
             body, round, reviser, inputs, next_step="human" if human else "review",
@@ -2916,8 +2917,9 @@ class Spec:
         applied = None
         if body.is_file() and body.stat().st_size:
             revised_body = check_section.canonicalize(defang_markers(body.read_text())).rstrip("\n") + "\n"
-            if marker_vendor:
-                revised_body = prepend_author_marker(revised_body, format_author_marker(marker_vendor, marker_model))
+            revised_body = rebuild_body_metadata(
+                revised_body, issue_body, format_author_marker(marker_vendor, marker_model) if marker_vendor else "",
+                format_spec_body_marker(reviser, model))
             body.write_text(revised_body)
             applied = body.read_text()
             binding = self.body_edit_binding(

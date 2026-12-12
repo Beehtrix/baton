@@ -4,6 +4,7 @@ Split from tests/test_spec.py (#897); the shared fixtures and helpers stay there
 """
 
 import json
+import re
 from pathlib import Path
 import subprocess
 
@@ -395,11 +396,13 @@ def test_the_limit_advisor_sees_the_issue_body_on_a_resumed_post(advised, monkey
 def test_tick_resumes_a_reply_then_accepts_and_enters_dev(loop, monkeypatch):
     clock = _spec_clock(monkeypatch)
     call, writes, started = spec.pr_helpers.call, [], []
-    loop.script = [CHANGES, reviser(), ACCEPT]
+    loop.script = [CHANGES, reviser(model="model-v"), ACCEPT]
+    payloads = []
 
     def unavailable(*args, input=None, limit=None):
         if args[:2] == ("issue", "comment") and args[-1].startswith("<!-- baton-spec-reply"):
             writes.append(clock["now"])
+            payloads.append(args[-1])
             if clock["now"] < 1_360:
                 return subprocess.CompletedProcess(args, 1, "", "HTTP 503 unavailable")
         return call(*args, input=input, limit=limit)
@@ -417,6 +420,7 @@ def test_tick_resumes_a_reply_then_accepts_and_enters_dev(loop, monkeypatch):
     assert started == [N]
     assert writes == [1_000] * 4 + [1_060] * 4 + [1_360]
     assert [run["role"] for run in loop.runs] == ["spec_review", "spec", "spec_review"]
+    assert len(set(payloads)) == 1 and re.match(r"<!-- baton-spec-reply round=1 by=\w+ model=model-v -->\n", payloads[0])
     assert len(loop.gh.posted("<!-- baton-spec-reply")) == 1
     assert len(loop.gh.posted("<!-- baton-verdict: accept")) == 1
     assert "ready-for-agent" in loop.gh.labels and "needs-triage" not in loop.gh.labels

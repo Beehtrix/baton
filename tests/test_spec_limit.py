@@ -337,14 +337,14 @@ def test_adoption_is_not_offered_without_the_owner_body_file(advised, monkeypatc
 
 
 def test_only_older_rounds_are_dropped_to_fit_the_snapshot(allowed):
-    allowed.allow(3, snapshot_chars=8500)
+    allowed.allow(3, snapshot_chars=8700)
     first = {**POINTS, "reply": "### Points\n1. [decidable] FIRST-ROUND " + "z" * 1400 + "\nSPEC: changes"}
     allowed.script = [first, reviser(), POINTS, reviser(), POINTS, reviser(), ACCEPT]
     allowed.advice = [ADOPT]
     allowed.gh.body = "Goal\n" + "w" * 2800 + "\n"
     assert allowed.run() is True
     [snapshot] = allowed.advice_calls
-    assert len(snapshot) <= 8500 and "adopt_review_points" in snapshot
+    assert len(snapshot) <= 8700 and "adopt_review_points" in snapshot
     assert "Goal\n" + "w" * 2800 in snapshot and '<round-review round="3">' in snapshot
     assert ('<round-review round="1">' not in snapshot) and len(adoptions(allowed)) == 1
 

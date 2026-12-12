@@ -134,19 +134,20 @@ class Run:
 
 
 AUTHOR_MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,80}")
+MODEL_FIELD = rf"(?: model={AUTHOR_MODEL.pattern})?"   # the optional last field of a spec marker (#750)
 AUTHOR_MARKER = re.compile(
     r"^<!-- baton-author: vendor=(?P<vendor>[A-Za-z0-9_-]+) model=(?P<model>[A-Za-z0-9._:/-]{1,80}) -->$"
 )
-AUTHOR_MARKER_LINE = re.compile(r"^\s*<!-- baton-author\b.*-->\s*$")
+AUTHOR_MARKER_LINE = re.compile(r"^\s*<!-- baton-(?:author|spec-body)\b.*-->\s*$")   # also the reviser's body marker (#750)
 
 
 def is_author_marker_line(line):
-    """True for a standalone HTML comment line carrying a baton-author marker."""
+    """True for a standalone HTML comment line carrying a baton-author or baton-spec-body marker."""
     return bool(AUTHOR_MARKER_LINE.match(line.rstrip("\r")))
 
 
 def strip_author_markers(text):
-    """Drop standalone baton-author lines so section parsers ignore them anywhere in a body."""
+    """Drop standalone baton-author and baton-spec-body lines so section parsers ignore them anywhere in a body."""
     return "\n".join(line for line in (text or "").split("\n") if not is_author_marker_line(line))
 
 
@@ -191,6 +192,24 @@ def marker_vendor(value):
     return resolve_vendor(value)
 
 
+def format_spec_body_marker(vendor, model=""):
+    """The runner's `baton-spec-body` line naming the run that revised an issue body (#750)."""
+    return f"<!-- baton-spec-body by={vendor}{model_suffix(model)} -->"
+
+
+def leading_scan_line(body):
+    """The baton-scan line that opens BODY, else an empty string."""
+    first = (body or "").split("\n", 1)[0].rstrip("\r")
+    return first if first.startswith("<!-- baton-scan ") else ""
+
+
+def rebuild_body_metadata(revised, original, author_marker, body_marker):
+    """REVISED (a defanged reviser draft) under the metadata of ORIGINAL, in order: its leading
+    baton-scan line, AUTHOR_MARKER when set, then the one BODY_MARKER."""
+    scan = leading_scan_line(original)
+    return "\n".join([line for line in (scan, author_marker, body_marker) if line] + [revised])
+
+
 # Header line of a review or screenshot review comment; the model field is absent on historical ones.
 ROLE_HEADER = re.compile(
     rf"<!-- baton-(?P<kind>screenshot-review|review) round=(?P<round>[1-9][0-9]*) by=(?P<vendor>{MARKER_VENDOR})"
@@ -206,9 +225,9 @@ def prepend_author_marker(body, marker):
     """Put MARKER at the top of BODY, after a leading baton-scan line when present."""
     if not marker:
         return body
-    lines = (body or "").split("\n")
-    if lines and lines[0].startswith("<!-- baton-scan "):
-        return "\n".join([lines[0], marker, *lines[1:]])
+    scan = leading_scan_line(body)
+    if scan:
+        return "\n".join([scan, marker, *body.split("\n")[1:]])
     return f"{marker}\n{body}" if body else f"{marker}\n"
 
 

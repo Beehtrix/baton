@@ -14,7 +14,7 @@ import pytest
 from baton import dev, handoff, session, spec, tick
 from baton.common import Deferred, RestoreFailed
 from test_spec import (  # noqa: F401  (fixtures)
-    ACCEPT, BIN, CHANGES, EDITED, N, REVISED, _flaky_calls, _spec_clock, decision_blockers, defers, denied_failure,
+    ACCEPT, BIN, CHANGES, EDITED, N, REVISED, _flaky_calls, _spec_clock, record_bodies, decision_blockers, defers, denied_failure,
     gated, loop, refused, reviser, spec_handoffs,
 )
 
@@ -43,7 +43,7 @@ def test_changes_go_to_another_vendor_then_the_spec_is_reviewed_again(loop):
     assert "forged" not in review1 and "### Points\n1. [decidable] fix the step" in review1
     reply, = loop.gh.posted("<!-- baton-spec-reply round=1 by=")
     assert reply.endswith("round 1\n\nanswered")
-    assert loop.gh.body == "Goal\nNew step\n"
+    assert loop.gh.content == "Goal\nNew step\n"
     # The round-2 reviewer is told what the revision changed.
     assert "the issue body diff is" in loop.runs[2]["prompt"]
     assert loop.runs[0]["vendor"] != loop.runs[1]["vendor"]
@@ -129,7 +129,7 @@ def test_a_revision_survives_two_tls_timeouts_on_the_body_edit(loop):
     loop.gh.flaky["issue edit --body-file"] = [(TLS, False), (TLS, False)]
     loop.script = [CHANGES, reviser(body="Goal\nNew step\n"), ACCEPT]
     assert loop.run() is True
-    assert loop.gh.body == "Goal\nNew step\n"
+    assert loop.gh.content == "Goal\nNew step\n"
     assert sum(1 for c in loop.gh.calls if c[:2] == ["issue", "edit"] and "--body-file" in c) == 3
     assert loop.gh.posted("<!-- baton-spec-reply round=1 by=") and "ready-for-agent" in loop.gh.labels
 
@@ -165,24 +165,26 @@ def test_a_gh_failure_that_outlasts_the_retries_is_in_runner_log(loop, monkeypat
     assert "gh issue edit failed after 4 tries (gh: HTTP 502: Bad Gateway)" in loop.log()
     clock["now"] = 1_060
     assert loop.run() is True
-    assert loop.gh.body == "Goal\nNew step\n"
+    assert loop.gh.content == "Goal\nNew step\n"
     assert [run["role"] for run in loop.runs] == ["spec_review", "spec", "spec_review"]
 
 
 def test_a_transient_body_edit_defers_then_recovers_without_a_second_worker(loop, monkeypatch):
     """spec_body_edit_failed: no early replay, one reviser, body applied after 60s (#151)."""
     clock = _spec_clock(monkeypatch)
-    edits = []
+    edits, texts = [], []
     loop.gh.comments = []
-    loop.script = [CHANGES, reviser(body="Goal\nNew step\n"), ACCEPT]
+    loop.script = [CHANGES, reviser(body="Goal\nNew step\n", model="model-v"), ACCEPT]
 
     _flaky_calls(monkeypatch, clock, edits, ("issue", "edit"), "--body-file")
+    record_bodies(monkeypatch, ("issue", "edit"), texts)
     with pytest.raises(Deferred, match="spec_body_edit_failed"):
         loop.run()
     assert [run["role"] for run in loop.runs] == ["spec_review", "spec"]
     assert loop.gh.body == "Goal\nOld step\n"
     saved = handoff.load_retry(session.resolve(loop.env), N, "spec_body_edit_failed")
-    assert saved["attempts"] == 0 and saved["continuation"]["intended"] == "Goal\nNew step\n"
+    assert saved["attempts"] == 0 and saved["continuation"]["intended"] == (
+        "<!-- baton-spec-body by=codex model=model-v -->\nGoal\nNew step\n")
     clock["now"] = 1_059
     before = len(edits)
     with pytest.raises(Deferred, match="spec_body_edit_failed"):
@@ -195,7 +197,8 @@ def test_a_transient_body_edit_defers_then_recovers_without_a_second_worker(loop
                for c in loop.gh.calls) == 1
     assert [run["role"] for run in loop.runs] == ["spec_review", "spec", "spec_review"]
     assert set(edits) == {1_000, 1_060}
-    assert loop.gh.body == "Goal\nNew step\n"
+    assert len(set(texts)) == 1 and texts[0] == saved["continuation"]["intended"]   # the replay posts the first bytes
+    assert loop.gh.body == texts[0] and loop.gh.content == "Goal\nNew step\n"
     assert len(loop.gh.posted("<!-- baton-spec-reply round=1 by=")) == 1
     assert not list(Path(loop.env["STATE"]).glob("handoff-*-*spec_body_edit_failed.json"))
 
@@ -218,7 +221,7 @@ def test_a_lost_body_edit_response_is_recognized_without_a_second_write(loop, mo
     monkeypatch.setattr(spec.pr_helpers, "call", write_then_fail)
     assert loop.run() is True
     assert len(edits) == 1
-    assert loop.gh.body == "Goal\nNew step\n"
+    assert loop.gh.content == "Goal\nNew step\n"
     assert [run["role"] for run in loop.runs] == ["spec_review", "spec", "spec_review"]
     assert not list(Path(loop.env["STATE"]).glob("handoff-*-*spec_body_edit_failed.json"))
 
@@ -489,7 +492,7 @@ def test_a_stop_after_the_body_edit_landed_resumes_without_a_second_reviser(loop
             loop.run()
     saved = handoff.load_retry(session.resolve(loop.env), N, "spec_body_edit_failed")
     assert saved is not None and saved["phase"] == "landed"
-    assert loop.gh.body == "Goal\nNew step\n"
+    assert loop.gh.content == "Goal\nNew step\n"
     monkeypatch.setattr(spec.Spec, "finish_revision_reply", real)
     clock["now"] = 1_100
     assert loop.run() is True

@@ -138,6 +138,8 @@ def test_round_1_avoids_author_marker_and_falls_back_on_distinct_model_without_s
     assert loop.runs[0]["followup"] is True
     [verdict] = loop.gh.posted("<!-- baton-verdict: accept by=claude -->")
     assert "Review mode:" in verdict and "author claude" in verdict
+    # The marker names the model the producing run reported, not the "sonnet" route it was asked for.
+    assert verdict.startswith("<!-- baton-verdict: accept by=claude model=claude-sonnet-4-6 -->\n")
 
 
 def test_author_marker_waits_for_short_blocked_other_vendor_adr_0002(loop):

@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from . import advisor, agents, notify, pr_contract, recovery, statefile
 from . import pr as pr_helpers
-from .common import parse_role_header
+from .common import MODEL_FIELD, parse_role_header
 from .quota import atomic_json
 
 HANDOFF = advisor.HANDOFF
@@ -245,13 +245,13 @@ def _spec_comment_post_valid(item, binding, *, reason):
     if reviewer not in agents.ADAPTERS or type(round) is not int or round <= 0 or not isinstance(body, str):
         return False
     if reason == SPEC_REVIEW_POST:
-        if not body.startswith(f"<!-- baton-spec-review round={round} by={reviewer} -->\n"):
+        if not re.match(rf"<!-- baton-spec-review round={round} by={re.escape(reviewer)}{MODEL_FIELD} -->\n", body):
             return False
         # revise: points for the reviser; too-large: the owner takes the issue over (ADR 0043).
         if binding.get("next") not in ("revise", "too-large"):
             return False
     else:
-        if not re.match(rf"<!-- baton-spec-reply round={round}( human)? by={re.escape(reviewer)} -->\n", body):
+        if not re.match(rf"<!-- baton-spec-reply round={round}( human)? by={re.escape(reviewer)}{MODEL_FIELD} -->\n", body):
             return False
         if binding.get("next") not in ("review", "human"):
             return False
@@ -280,7 +280,8 @@ def _spec_accept_post_valid(item, binding, *, reason):
     if reviewer not in agents.ADAPTERS or type(round) is not int or round <= 0 or not isinstance(body, str):
         return False
     verdict = binding.get("verdict")
-    if not isinstance(verdict, str) or not verdict.startswith(f"<!-- baton-verdict: accept by={reviewer} -->\n"):
+    if not isinstance(verdict, str) or not re.match(
+            rf"<!-- baton-verdict: accept by={re.escape(reviewer)}{MODEL_FIELD} -->\n", verdict):
         return False
     if f"round {round}: accept" not in verdict.split("\n", 2)[1]:
         return False

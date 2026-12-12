@@ -3,6 +3,7 @@ memory and stubs for the agent runs. Ported from tests/spec-round.sh (the round 
 the spec_loop of run.sh."""
 from conftest import runner_log as logged_text
 import json
+import re
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -240,8 +241,16 @@ class FakeGH:
                 self.pr_state = "MERGED"
         return subprocess.CompletedProcess(args, 1, "", stderr) if stderr else subprocess.CompletedProcess(args, rc, out, "")
 
+    @property
+    def content(self):
+        """The issue body without the runner's `baton-spec-body` line (#750)."""
+        return "".join(line for line in self.body.splitlines(True) if not line.startswith("<!-- baton-spec-body "))
+
     def posted(self, marker):
-        return [c["body"] for c in self.comments if c["body"].startswith(marker)]
+        """Comment bodies starting with MARKER; a marker ending in ` -->` also takes a ` model=M` field before it (#750)."""
+        head = marker.removesuffix(" -->")
+        pattern = re.compile(re.escape(head) + (r"(?: model=\S+)?" + re.escape(" -->") if head != marker else ""))
+        return [c["body"] for c in self.comments if pattern.match(c["body"])]
 
     def ran(self, *prefix):
         return any(call[:len(prefix)] == list(prefix) for call in self.calls)
@@ -404,6 +413,23 @@ def _flaky_calls(monkeypatch, clock, hits, command, *needles, body=None):
     flaky_gh(monkeypatch, spec.pr_helpers, clock, hits, match)
 
 
+def record_bodies(monkeypatch, command, sink):
+    """Append the text (--body, or the --body-file contents) of every gh call that is COMMAND to SINK, failed or not (#750).
+
+    Install it after the failure injection so it sees each attempt."""
+    inner = spec.pr_helpers.call
+
+    def call(*args, input=None, limit=None):
+        if args[:2] == command:
+            if "--body" in args:
+                sink.append(args[args.index("--body") + 1])
+            elif "--body-file" in args:
+                sink.append(Path(args[args.index("--body-file") + 1]).read_bytes().decode())
+        return inner(*args, input=input, limit=limit)
+
+    monkeypatch.setattr(spec.pr_helpers, "call", call)
+
+
 @pytest.fixture
 def spec_handoffs(loop, monkeypatch):
     events, notices = [], []
@@ -533,7 +559,8 @@ def test_a_revised_body_and_reply_keep_a_quoted_marker_defanged_and_drop_a_forge
     assert gated.run() is True
     assert f"1. **Summary.** {DEFANGED}" in gated.gh.body
     assert "baton-verdict" not in gated.gh.body
-    assert gated.gh.body.count("<!-- baton-") == 1   # only the runner's author marker, on the first line
+    assert gated.gh.body.count("<!-- baton-") == 2   # only the runner's author and spec-body markers, on the first lines
+    assert gated.gh.body.split("\n")[1].startswith("<!-- baton-spec-body by=")
     assert gated.gh.body.split("\n")[0] == author
     reply, = gated.gh.posted("<!-- baton-spec-reply round=")
     assert f"reply: {DEFANGED}" in reply and "baton-forged" not in reply
