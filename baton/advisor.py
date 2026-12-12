@@ -125,6 +125,7 @@ class Decision:
     previous: bool = False
     answers: tuple = ()    # grounded answer set for answer_spec_questions, else ()
     backend: str = ""      # "claude" or "deepseek"; "" when no record names one
+    model: str = ""        # the model the backend reported (Attempt.actual_model), "" when it reported none (#751)
     profile: dict = field(default_factory=dict)   # a ReplyTask's parsed reply, else {}
     decision_id: str = ""  # set only by the call that created the record
     cap: int = -1          # max_extra_rounds, when reaching it meant no advisor call
@@ -386,12 +387,13 @@ def reservations(env, point, item):
 
 
 def grants(env, point, item, pending):
-    """The extra rounds spent at POINT this episode, {id: (reason, backend)}: a reservation and its
+    """The extra rounds spent at POINT this episode, {id: (reason, backend, model)}: a reservation and its
     record count once, and a reservation without a record stays spent."""
-    held = dict.fromkeys(reservations(env, point, item), ("", ""))
+    held = dict.fromkeys(reservations(env, point, item), ("", "", ""))
     for record in pending:
         if record["point"] == point and record["executed"] in GRANTING:
-            held[record["decision_id"]] = (record.get("reason", ""), record.get("backend") or "deepseek")
+            held[record["decision_id"]] = (record.get("reason", ""), record.get("backend") or "deepseek",
+                                           record.get("actual_model", ""))
     return held
 
 
@@ -489,7 +491,7 @@ def previous_attempt(env, item, point, pending):
         if record["point"] == point and record["executed"] != record["rule"]:
             return Decision(HANDOFF, record["reason"], advised=record["executed"],
                             failure=USED, previous=True,
-                            backend=record.get("backend") or "deepseek")
+                            backend=record.get("backend") or "deepseek", model=record.get("actual_model", ""))
     if granted(env, point, item):
         return Decision(HANDOFF, failure=GRANTED, previous=True)
     return None
@@ -516,7 +518,8 @@ def pending_door(env, point, item, task_kind):
         if record["point"] == point and record.get("one_way_door") and record.get("mode") == "live":
             decision = Decision(HANDOFF, record.get("reason", ""), tuple(record.get("evidence") or ()),
                                 record.get("advised", ""), record.get("failure") or "", previous=True,
-                                backend=record.get("backend") or "deepseek", facts=record.get("facts", ""))
+                                backend=record.get("backend") or "deepseek", model=record.get("actual_model", ""),
+                                facts=record.get("facts", ""))
             return decision, tuple(record.get("actions") or ()), record["one_way_door"]
     return None
 
@@ -842,7 +845,7 @@ def door_hit(env, point, item, task_kind, mode, rule, actions, one_way, pending,
     if not live:
         return prior
     return Decision(rule, prior.reason, prior.evidence, prior.advised, failure, previous=True, backend=prior.backend,
-                    cap=prior.cap, grants=prior.grants)
+                    model=prior.model, cap=prior.cap, grants=prior.grants)
 
 
 def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=None, rule=HANDOFF, mode=None,
@@ -874,13 +877,13 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
             held, cap = grants(env, point, item, pending), max_extra_rounds(env)
             if len(held) >= cap and not (door and reserved):   # a reserved round is no new grant: its refusal is recorded
                 grant_id = next(reversed(held), "")
-                reason, backend = held[grant_id] if grant_id else ("", "")
+                reason, backend, model = held[grant_id] if grant_id else ("", "", "")
                 saved = next((record for record in pending if record.get("decision_id") == grant_id), {})
                 # A door keeps the saved recommendation; an ordinary cap hand-off still quotes only the reason.
                 recommendation = saved.get("advised", "") if one_way else ""
                 return door_hit(env, point, item, task_kind, effective, rule, actions, one_way, pending,
                                 Decision(rule, reason, advised=recommendation, previous=True, backend=backend,
-                                         cap=cap, grants=len(held)), question=question)
+                                         model=model, cap=cap, grants=len(held)), question=question)
         attempt = None if limit else previous_attempt(env, item, point, pending)
     except OSError as error:
         return Decision(rule, failure=f"could not read advisor state: {type(error).__name__}", previous=True)
@@ -907,7 +910,8 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
             return door_hit(env, point, item, task_kind, effective, rule, actions, one_way, pending,
                             Decision(rule, record.get("reason", ""), tuple(record.get("evidence") or ()),
                                      record.get("advised", ""), "duplicate snapshot", previous=True,
-                                     backend=record.get("backend") or "deepseek"), digest, question)
+                                     backend=record.get("backend") or "deepseek",
+                                     model=record.get("actual_model", "")), digest, question)
     decision_id = uuid4().hex
     answering = "answer_spec_questions" in actions
     version = (task.version if task else QUESTIONS_PROMPT_VERSION if answering
@@ -999,7 +1003,7 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
                + "".join(f" {name}={miss!r}" for name, miss in misses if miss))
     return Decision("extra_round" if resumed else executed, reason, tuple(evidence), advised, failure, True,
                     answers=answers,
-                    backend=chosen.backend, profile=profile, decision_id=decision_id, facts=facts)
+                    backend=chosen.backend, model=chosen.actual_model, profile=profile, decision_id=decision_id, facts=facts)
 
 
 def pending_items(env, task_kind):

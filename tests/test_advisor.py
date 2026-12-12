@@ -946,3 +946,27 @@ def test_only_a_backend_call_keeps_the_facts(adv):
     assert decision.facts == FACTS
     adv.mode = "off"
     assert advisor.advise(adv.env, "review_limit", 51, "s", ("extra_round",), facts=FACTS).facts == ""
+
+
+@pytest.mark.parametrize("order, claude_reply, model", [
+    (("claude", "deepseek"), ({"action": "extra_round", "reason": "r", "evidence": []}, {"actual_model": "claude-opus-5-5"}),
+     "claude-opus-5-5"),
+    (("claude", "deepseek"), (RuntimeError("down"), None), ""),   # fell back to DeepSeek: it reports no model
+    (("deepseek",), None, ""),
+], ids=["claude", "fallback-to-deepseek", "deepseek"])
+def test_a_decision_carries_the_winning_attempts_reported_model(adv, monkeypatch, order, claude_reply, model):
+    """#751: the reported model, never the configured request model, travels with the backend."""
+    monkeypatch.setattr(advisor, "settings", lambda env: Advisor(env_file=None, backend_order=order, mode="live"))
+    monkeypatch.setattr(advisor, "claude_unavailable", lambda env: "")
+
+    def call_claude(cfg, env, text, actions, **options):
+        if isinstance(claude_reply[0], Exception):
+            raise claude_reply[0]
+        return claude_reply
+    monkeypatch.setattr(advisor, "call_claude", call_claude)
+    adv.replies = [EXTRA]
+    d = advisor.advise(adv.env, "review_limit", 12, "snapshot", ("extra_round",), revalidate=lambda: True)
+    assert d.extra_round and d.model == model
+    assert d.backend == ("claude" if model else "deepseek")
+    again = advisor.advise(adv.env, "review_limit", 12, "snapshot", ("extra_round",))   # the saved record, no call
+    assert again.previous and again.model == model

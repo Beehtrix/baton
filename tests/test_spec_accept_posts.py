@@ -641,6 +641,24 @@ def test_an_advisor_answer_row_drops_a_forged_marker_line_and_defangs_a_quoted_o
     assert "baton-forged" not in body and body.count("<!-- baton-") == 1   # only the runner's own marker
 
 
+@pytest.mark.parametrize("binding, suffix", [
+    ({"backend": "claude", "model": "claude-opus-5-5"}, " model=claude-opus-5-5"),
+    ({"backend": "claude", "model": ""}, " model=unknown"),
+    ({"backend": "deepseek"}, " model=unknown"),
+])
+def test_an_advisor_answer_names_the_backend_and_the_reported_model(binding, suffix):
+    rows = [{"id": "q1", "text": "Yes.", "citations": ["c1"]}]
+    body = spec.Spec.format_answer_body(None, {"round": 1, **binding}, rows, "d" * 64)
+    assert body.startswith(f"<!-- baton-advisor-answer round=1 questions={'d' * 64} by={binding['backend']}{suffix} -->\n")
+    assert spec.ADVISOR_ANSWER.match(body)
+
+
+@pytest.mark.parametrize("suffix", ["", " model=claude-opus-5-5", " model=unknown"])
+def test_legacy_and_extended_advisor_answer_markers_classify_alike(suffix):
+    marker = spec.ADVISOR_ANSWER.match(f"<!-- baton-advisor-answer round=2 questions={'a' * 64} by=claude{suffix} -->\nx")
+    assert marker and marker["r"] == "2" and marker["q"] == "a" * 64
+
+
 DECISIONS = ("### Decisions for the owner\n"
              "- Should the loop record X? Proposed: yes, as a new ADR.\n")
 
@@ -1173,13 +1191,14 @@ def test_claude_answers_name_claude_in_the_marker_heading_and_reader(advised, mo
     advised.gh.body = f"Goal\n{EXCERPT}\n"
     advised.script = [CHANGES, reviser(QUESTIONS, outcome="SPEC: human"), reviser("adopted"), ACCEPT]
     [reply] = advice(grounded())
-    row = {"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(reply)}
+    row = {"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(reply),
+           "modelUsage": {"claude-opus-5-5": {}}}
     monkeypatch.setattr(retrospective_analyst, "bounded_process",
                         lambda *a, **k: ("success", json.dumps(row).encode(), 0, {}))
     monkeypatch.setattr(dev, "setup_worktree", lambda *a, **k: ("", False))
     assert advised.run() is True
     [answer] = advised.gh.posted("<!-- baton-advisor-answer")
-    assert " by=claude -->\n## Advisor answers (Claude), round " in answer
+    assert " by=claude model=claude-opus-5-5 -->\n## Advisor answers (Claude), round " in answer
     assert advised.advice_calls == []
     contexts = [p.read_text() for p in Path(advised.env["CTX"]).glob(f"issue-{N}-spec-*-revise-*.md")]
     assert any('<advisor-answer author="Claude">' in text for text in contexts)

@@ -85,7 +85,7 @@ STATE_RE = re.compile(r"<!-- baton-spec-(?P<k>review|reply) round=(?P<r>[0-9]+)(
 KIND_RE = (r"<!-- baton-spec-%s round=[0-9]+( human)? by=(?P<v>" + MARKER_VENDOR + ")" + MODEL_FIELD + " -->")
 VERDICT_LINE = re.compile(r"^(SPEC|RESULT): ")
 ADVISOR_ANSWER = re.compile(
-    r"^<!-- baton-advisor-answer round=(?P<r>\d+) questions=(?P<q>[0-9a-f]+) by=(?:claude|deepseek) -->")
+    rf"^<!-- baton-advisor-answer round=(?P<r>\d+) questions=(?P<q>[0-9a-f]+) by=(?:claude|deepseek){MODEL_FIELD} -->")
 CUT_MARK = re.compile(r"^\[cut: \d+ more characters\]$", re.M)   # what review.cut leaves in a cut entry
 ACCEPTED_ADR = re.compile(r"\A---\n(?:[^\n]*\n)*?status:\s*accepted\b", re.I)
 PENDING_ACCEPT = re.compile(
@@ -1157,7 +1157,7 @@ class Spec:
             cleaned.append(f"### {row['id']}\n{text}\n\nCitations: {cites}")
         backend = binding.get("backend") or "deepseek"
         return (
-            f"<!-- baton-advisor-answer round={binding['round']} questions={questions_digest} by={backend} -->\n"
+            f"<!-- baton-advisor-answer round={binding['round']} questions={questions_digest} by={backend}{model_suffix(binding.get('model', ''))} -->\n"
             f"## Advisor answers ({advisor.LABELS[backend]}), round {binding['round']}\n\n"
             f"Answering the reviser's questions (comment digest `{questions_digest[:12]}`).\n\n"
             + "\n\n".join(cleaned)
@@ -1324,7 +1324,7 @@ class Spec:
                     sources, row["citations"], row.get("considered", ()), row["text"]):
                 self.handoff(f"{why} Advisor {issue}.", "spec_questions")
                 return "stop"
-        return self.publish_advisor_answers({**binding, "backend": result.decision.backend}, answers)
+        return self.publish_advisor_answers({**binding, "backend": result.decision.backend, "model": result.decision.model}, answers)
 
     def post_comment(self, reason, binding, *, initial, claim=None, context=None, after_save=None):
         """Save before sending a spec comment, or consume a due attempt before reconciling (#151).
@@ -1730,7 +1730,7 @@ class Spec:
         n = self.issue
         backend = decision.backend or "deepseek"
         listing = "\n".join(f"{i}. [{p['tag']}] {p['text']}" for i, p in enumerate(points, 1))
-        body = (f"<!-- baton-advisor-adoption round={round} by={backend} -->\n"
+        body = (f"<!-- baton-advisor-adoption round={round} by={backend}{model_suffix(decision.model)} -->\n"
                 f"## Advisor adoption ({advisor.LABELS[backend]}), round {round}\n\n"
                 "At the spec round limit the advisor adopted these points of the latest review on the owner's "
                 "behalf, as the review states them. This is not an owner decision: owner comments still win.\n\n"

@@ -25,7 +25,7 @@ import time
 from typing import NamedTuple
 
 from . import advisor, agents, base_note, check_verdicts, checkpoint, checks as check_section, conflict_fix, design_findings, dispatch, fix, handoff as owner_handoff, hooks as telemetry, merge, notify, pick, pr as pr_helpers, prompts, runner_facts, scratch, tiers, vendors
-from .common import Deferred, Exhausted, PROFILE_MARKER, RestoreFailed, cited_adr_keys, git, defang_markers, model_suffix
+from .common import MODEL_FIELD, Deferred, Exhausted, PROFILE_MARKER, RestoreFailed, cited_adr_keys, git, defang_markers, model_suffix
 from .eligibility import list_open_issues
 from . import recovery as task_recovery
 
@@ -78,7 +78,8 @@ def paginated(args):
     return out
 
 
-ADOPTION_MARKER = re.compile(r"<!-- baton-advisor-adoption round=\d+ by=(claude|deepseek) -->")
+ADOPTION_MARKER = re.compile(rf"<!-- baton-advisor-adoption round=\d+ by=(claude|deepseek){MODEL_FIELD} -->")
+ANSWER_MARKER = re.compile(rf"<!-- baton-advisor-answer round=\d+ questions=[0-9a-f]+ by=(claude|deepseek){MODEL_FIELD} -->")
 
 
 def load_fix_rounds(text):
@@ -111,7 +112,7 @@ def issue_context_from(issue, data, owner, limit):
         if body.startswith(PROFILE_MARKER):
             continue
         # Advisor answers are runner-wrapped owner posts: keep them out of owner context (#125).
-        answer = re.match(r"<!-- baton-advisor-answer round=\d+ questions=[0-9a-f]+ by=(claude|deepseek) -->", body)
+        answer = ANSWER_MARKER.match(body)
         if login == owner and answer:
             safe = cut(body, limit).replace("</advisor-answer>", "<\\/advisor-answer>")
             author = {"claude": "Claude", "deepseek": "DeepSeek"}[answer[1]]
