@@ -43,6 +43,11 @@ def branches(issue):
     return (f"{BRANCH}{issue}", f"{LEGACY_BRANCH}{issue}")
 
 
+def spec_branch(issue):
+    """The branch a spec round of an issue commits its ADR edits on."""
+    return f"docs/spec-issue-{issue}"
+
+
 def worktrees(root):
     """(issue, path) of every agent worktree on disk, either naming."""
     found = []

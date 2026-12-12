@@ -33,7 +33,7 @@ import subprocess
 import sys
 import time
 
-from . import advisor, agents, checks as check_section, closing_check, design_findings, dispatch, e2e_gate, eligibility, fix, handoff as owner_handoff, hooks as telemetry, merge, notify, pick, pr as pr_helpers, prompts, recovery, review, runner_log, scratch, tiers, vendors
+from . import advisor, agents, checks as check_section, closing_check, design_findings, dispatch, e2e_gate, eligibility, fix, handoff as owner_handoff, hooks as telemetry, merge, names, notify, pick, pr as pr_helpers, prompts, recovery, review, runner_log, scratch, tiers, vendors
 from .common import (ADR_CITATION, MODEL_FIELD, Deferred, PROFILE_MARKER, TOO_LARGE_VERDICT, child_env, format_author_marker, git,
                      last_line, marker_vendor as resolve_marker_vendor, MARKER_VENDOR, parse_author_marker, permission_denials, push, push_transient,
                      defang_markers, defang_value, format_spec_body_marker, model_suffix, rebuild_body_metadata, strip_markers)
@@ -504,7 +504,7 @@ class Spec:
         self.self_dir, self.repo_dir = Path(str(env.config.paths.self_dir)), str(env.dirs.clone)
         self.url = f"https://github.com/{self.repo}/issues/{issue}"
         self.wt = Path(str(env.dirs.worktrees), f"spec-{issue}")
-        self.branch = f"docs/spec-issue-{issue}"
+        self.branch = names.spec_branch(issue)
         self.pr, self.base, self.adr_head = "", "origin/main", ""
         self.adr_read, self.adr_round = None, None
         # Grants applied to this loop (ADR 0014): the round the latest one allows, or, for a grant

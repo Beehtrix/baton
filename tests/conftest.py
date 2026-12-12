@@ -537,6 +537,14 @@ def no_runner_credentials(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def advisor_stops_are_no_one_way_door(monkeypatch):
+    """A test of another behaviour reads no GitHub for the one-way-door rule (ADR 0032): the stop does not match.
+    tests/test_one_way_door.py restores handoff.one_way_door."""
+    from baton import handoff
+    monkeypatch.setattr(handoff, "one_way_door", lambda *args, **kwargs: "")
+
+
 SYSTEM_TEMP = Path(tempfile.gettempdir())   # also holds FULL
 LOG_ROOTS = None   # where a runner log may be written; None: pytest's base temp and SYSTEM_TEMP
 

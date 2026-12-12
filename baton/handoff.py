@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from . import advisor, agents, notify, pr_contract, recovery, statefile
+from . import advisor, agents, names, notify, pr_contract, recovery, statefile
 from . import pr as pr_helpers
 from .common import MODEL_FIELD, parse_role_header
 from .quota import atomic_json
@@ -828,6 +828,7 @@ def retry_ready_labels(env):
 
 
 COMMENT_CAP = 1500   # for the why text and for the advisor note, each
+QUESTION_CAP, DOOR_CAP = 700, 500   # a one-way door's question and match details, which leave room for its options
 PATH_PLACEHOLDER = "[runner path]"   # not in angle brackets: markdown would hide it
 OWNER_ACTION = {
     "issue": "Check the reason above; remove `ready-for-human` when baton should pick this up again.",
@@ -855,8 +856,8 @@ def _owner_action(env, reason, kind, number):
     return OWNER_ACTION[kind]
 
 
-def _sanitize(env, text):
-    """TEXT fit for a public comment: no secrets, no runner-host paths, bounded length."""
+def _sanitize(env, text, cap=COMMENT_CAP):
+    """TEXT fit for a public comment: no secrets, no runner-host paths, bounded to CAP characters."""
     text = advisor.redact(text, advisor.redaction_values(env)).strip()
     roots = {str(root) for group in (env.dirs, env.config.paths) for root in vars(group).values() if root}
     roots.add(str(env.home))
@@ -864,8 +865,8 @@ def _sanitize(env, text):
     # Longest first, so the most specific directory is replaced whole.
     found = "|".join(re.escape(root) for root in sorted(roots, key=len, reverse=True) if len(root) > 1)
     text = re.sub(rf"(?:{found})(?![\w-])", PATH_PLACEHOLDER, text)
-    if len(text) > COMMENT_CAP:
-        text = text[:COMMENT_CAP] + " … [truncated]"
+    if len(text) > cap:
+        text = text[:cap] + " … [truncated]"
     return text
 
 
@@ -900,7 +901,8 @@ def _comment_author_body(comment):
 
 
 def _post_reason(env, reason, entry, *, kind, number, why, decision):
-    """Comment why NUMBER is handed to the owner (#391). Never blocks the handoff."""
+    """Comment why NUMBER is handed to the owner (#391). Never blocks the handoff. True when the comment
+    is up (or was already the last one), False when it could not be read or posted."""
     parts = [f"Handed to the owner: `{reason}` (category {entry.category}).", _sanitize(env, why)]
     if decision:
         parts.append(_sanitize(env, advisor.handoff_note(decision)))
@@ -909,10 +911,10 @@ def _post_reason(env, reason, entry, *, kind, number, why, decision):
     history, result = _comment_history(env, number)
     if history is None:
         notify.log(f"#{number}: could not read the comments, so no hand-off comment was posted{pr_helpers.why(result)}")
-        return
+        return False
     expected = (env.repo.owner, body)
     if history and _comment_author_body(history[-1]) == expected:
-        return
+        return True
 
     def reconcile():
         comments, read = _comment_history(env, number)
@@ -941,11 +943,17 @@ def _post_reason(env, reason, entry, *, kind, number, why, decision):
                            reconcile=reconcile)
     if result.returncode != 0:
         notify.log(f"#{number}: could not post the hand-off comment{pr_helpers.why(result)}")
+    return result.returncode == 0
 
 
 def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, item, episode,
-            after_labels, decision=None, before_labels=None):
-    """The one terminal handoff: outcomes, labels, telemetry, notify, log."""
+            after_labels, decision=None, before_labels=None, required=False):
+    """The one terminal handoff: outcomes, labels, telemetry, notify, log. REQUIRED posts the
+    one-way-door comment before a caller's before_labels callback. A failed post is logged and
+    the hand-off still completes: a one-way door reaches the owner either way."""
+    if required:
+        _post_reason(env, reason, entry, kind=kind, number=number,
+                     why=text() if callable(text) else text, decision=decision)
     def clear_handoff_episode():
         clear_episode(env, episode, item or number)
         recovery.clear_episode(env, episode)
@@ -967,7 +975,7 @@ def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, ite
     # The comment that explains the handoff goes up before the label; a caller's own replaces ours.
     if before_labels:
         before_labels()
-    else:
+    elif not required:
         _post_reason(env, reason, entry, kind=kind, number=number, why=text() if callable(text) else text,
                      decision=decision)
     result = label_ready(env, kind, number, remove=remove)
@@ -1029,6 +1037,118 @@ def _category1(env, reason, *, item, episode, transient, continuation, resume):
     return Result(DEFER, handed_off=False, continuation=binding)
 
 
+def _mode(env, entry):
+    """The effective advisor mode at a stop: the global mode after the reason's cap, off when disabled."""
+    return capped_mode(advisor.settings(env).mode if advisor.enabled(env) else "off", entry.mode)
+
+
+def _live(env, entry):
+    return _mode(env, entry) == "live"
+
+
+DOOR_CLASSES =("security", "payments", "data", "decision")
+
+
+def _json_list(args):
+    """The parsed JSON of a gh call, or None when it fails or is not JSON."""
+    from . import eligibility   # eligibility imports this module
+    return eligibility.default_gh_json(*args)
+
+
+def _door_scope(env, kind, number):
+    """PR numbers an advisor stop is about: the PR itself, or every open PR on the issue's branches.
+    None when the listing is unreadable."""
+    if kind == "pr":
+        return [str(number)]
+    found = []
+    for branch in (*names.branches(number), names.spec_branch(number)):
+        listed = _json_list(("pr", "list", "-R", env.repo.gh_repo, "--state", "open", "--head", branch,
+                             "--limit", "100", "--json", "number"))
+        # A full page may hide more PRs: completeness cannot be established, so the rule fails closed.
+        if not isinstance(listed, list) or len(listed) >= 100 or any(
+                not isinstance(row, dict) or type(row.get("number")) is not int for row in listed):
+            return None
+        found += [str(row["number"]) for row in listed]
+    return found
+
+
+def _door_labels(env, route, number, wanted):
+    """The WANTED labels on an issue or PR; None when its labels cannot be read."""
+    data = _json_list((route, "view", str(number), "-R", env.repo.gh_repo, "--json", "labels"))
+    rows = data.get("labels") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                                         for row in rows):
+        return None
+    return sorted({row["name"] for row in rows} & set(wanted))
+
+
+def _door_issue(env, pr):
+    """The issue a PR implements, "" when none; None when the PR cannot be read."""
+    data = _json_list(("pr", "view", str(pr), "-R", env.repo.gh_repo, "--json", "headRefName,body,closingIssuesReferences"))
+    refs = data.get("closingIssuesReferences") if isinstance(data, dict) else None
+    if (not isinstance(refs, list) or not isinstance(data.get("headRefName"), str)
+            or not isinstance(data.get("body"), str)):
+        return None
+    for ref in refs:   # linked_task reads these fields
+        repository = ref.get("repository") if isinstance(ref, dict) else None
+        owner = repository.get("owner") if isinstance(repository, dict) else None
+        if (not isinstance(owner, dict) or not isinstance(owner.get("login"), str)
+                or not isinstance(repository.get("name"), str) or type(ref.get("number")) is not int):
+            return None
+    try:
+        return pr_helpers.linked_task(data, env.repo.gh_repo)[0] or ""
+    except (ValueError, AttributeError, TypeError):   # conflicting task markers, or an unexpected shape
+        return None
+
+
+def _door_points(env, pr):
+    """Open Must fix classes of the PR's latest code review and its same-round screenshot review that
+    make a one-way door; None when the comments cannot be read."""
+    from . import review   # review imports this module
+    comments, _ = _comment_history(env, pr)
+    if comments is None or any(_comment_author_body(c) is None for c in comments):
+        return None   # one malformed row could hide a review point
+    rows = [{"author": c["user"], "body": c["body"]} for c in comments]
+    findings = review.must_fix_items(review.review_findings(rows, env.owner))
+    return sorted({kind for _, kind, _ in findings if kind in DOOR_CLASSES})
+
+
+def one_way_door(env, kind, number):
+    """Why the advisor stop on issue or PR NUMBER is a one-way door (ADR 0032), "" when it is not.
+    An input that cannot be read counts as a match."""
+    scope = _door_scope(env, kind, number)
+    if scope is None:
+        return "the open PRs of the issue could not be listed"
+    globs = (*getattr(env.repo, "owner_review_paths", ()), *getattr(env.repo, "one_way_door_paths", ()))
+    for pr in scope if globs else ():
+        touched = pr_helpers.owner_paths(env.repo.gh_repo, pr, globs)
+        if touched is None:
+            return f"the changed files of PR #{pr} could not be read"
+        if touched:
+            return f"PR #{pr} changes {', '.join(touched)}"
+    wanted = getattr(env.repo, "one_way_door_labels", ())
+    if wanted:
+        targets = [(kind, number)]
+        if kind == "pr":
+            issue = _door_issue(env, number)
+            if issue is None:
+                return f"PR #{number} could not be read to find its issue"
+            targets += [("issue", issue)] if issue else []
+        for route, target in targets:
+            labels = _door_labels(env, route, target, wanted)
+            if labels is None:
+                return f"the labels of {route} #{target} could not be read"
+            if labels:
+                return f"{route} #{target} is labelled {', '.join(labels)}"
+    for pr in scope:
+        classes = _door_points(env, pr)
+        if classes is None:
+            return f"the review comments of PR #{pr} could not be read"
+        if classes:
+            return f"PR #{pr} has an open {', '.join(classes)} review point"
+    return ""
+
+
 def run_restore_failed(env, failure, *, kind, number, hooks, episode=""):
     """End a run whose worktree cannot be trusted using only the item already in hand."""
     remove = ("agent-review", "agent-fix") if kind == "pr" else ("agent-wip",)
@@ -1063,12 +1183,21 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
         raise UnknownReason(f"unlisted handoff reason: {reason!r}")
     episode = str(episode or item or number)
 
-    def finish(decision=None):
+    def finish(decision=None, door=None):
+        """DOOR is (why, options) of a one-way door: the comment then asks the question with its options."""
         if fallback:
             return Result(HANDOFF, decision, False)
-        return _finish(env, reason, entry, kind=kind, number=number, title=title, text=text, hooks=hooks,
+        asked = text
+        if door:
+            options = [*(action for action in door[1] if action != HANDOFF), HANDOFF]
+            # The question and the match details each get their own bound, so the options always fit
+            # inside the comment's cap.
+            asked = lambda: (f"{_sanitize(env, text() if callable(text) else text, QUESTION_CAP)}\n\n"
+                             f"One-way door: {_sanitize(env, door[0], DOOR_CAP)}.\n"
+                             f"Options: {', '.join(options)}.")
+        return _finish(env, reason, entry, kind=kind, number=number, title=title, text=asked, hooks=hooks,
                        remove=remove, item=item, episode=episode, after_labels=after_labels,
-                       decision=decision, before_labels=before_labels)
+                       decision=decision, before_labels=before_labels, required=bool(door))
 
     if reason in RETRY_REASONS:
         # The ADR merge replays a transport failure, then hands off with its usual observation (#151).
@@ -1082,6 +1211,11 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
     # once wired. The #17 round limits still offer extra_round without that opt-in.
     if entry.category in (1, 4) or not entry.actions:
         return finish()
+    # A one-way door already decided and recorded (by a fallback call, or before an interruption) is
+    # repeated before any recovery is evaluated again: its refusal is never asked or resumed twice.
+    replay = advisor.pending_door(env, reason, number, kind) if _live(env, entry) else None
+    if replay:
+        return finish(replay[0], (replay[2], replay[1]))
     if observed_actions is not None:
         offered = tuple(a for a in entry.actions if a in observed_actions)
         if not offered and entry.mode != "observe":
@@ -1089,17 +1223,19 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
     elif entry.mode == "live" and "extra_round" in entry.actions:
         offered = ("extra_round",)
     else:
-        prior = advisor.saved_attempt(env, reason, number, kind)
-        return finish(prior)
-    cfg = advisor.settings(env)
-    mode = capped_mode(cfg.mode if advisor.enabled(env) else "off", entry.mode)
+        return finish(advisor.saved_attempt(env, reason, number, kind))
+    mode = _mode(env, entry)
     if mode == "off":
         return finish(advisor.saved_attempt(env, reason, number, kind))
+    door = one_way_door(env, kind, number)
     typed = entry.mode == "observe" or any(action not in advisor.GRANTING for action in offered)
     decision = advisor.advise(env, reason, number, snapshot, offered, task_kind=kind,
                              revalidate=revalidate, rule=HANDOFF, mode=mode,
                              category=entry.category if typed else None, grant_round=grant_round, fields=fields,
-                             loop_facts=loop_facts, facts=facts)
+                             loop_facts=loop_facts, facts=facts, one_way=door,
+                             question=_sanitize(env, text() if callable(text) else text) if door else "")
+    if door and mode == "live":
+        return finish(decision, (door, tuple(dict.fromkeys((*offered, HANDOFF)))))
     if decision.action == HANDOFF:
         return finish(decision)
     return Result(decision.action, decision, False)

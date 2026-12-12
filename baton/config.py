@@ -102,6 +102,11 @@ class Repo:
     # one, under its old or new name, never auto-merges: it goes to the owner after review and
     # CI pass, and no advisor may release it (#131).
     owner_review_paths: tuple[str, ...] = ()
+    # At an advisor stop (ADR 0032) a PR touching one of these globs or one of owner_review_paths, an issue or PR carrying one of
+    # these labels, or an open security, payments, data or decision review point makes the stop a
+    # one-way door: it goes to the owner instead of the advisor's recovery.
+    one_way_door_paths: tuple[str, ...] = ()
+    one_way_door_labels: tuple[str, ...] = ()
     # false: the advisor (#17) is never called for this repository: its issue and PR text stays
     # on the host, and its decision points use the rules.
     advisor: bool = True
@@ -951,8 +956,9 @@ def _check_repo(repo):
         raise ConfigError('repos.secret_env_keys: expected UPPER_CASE names')
     if any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.]*', p) for p in repo.tmp_prefixes):
         raise ConfigError('repos.tmp_prefixes: expected plain names such as myapp')
-    if any(p.startswith('/') or '..' in p.split('/') for p in repo.owner_review_paths):
-        raise ConfigError('repos.owner_review_paths: expected globs relative to the repository root')
+    for key in ('owner_review_paths', 'one_way_door_paths'):
+        if any(p.startswith('/') or '..' in p.split('/') for p in getattr(repo, key)):
+            raise ConfigError(f'repos.{key}: expected globs relative to the repository root')
 
 
 def main(argv=None):
