@@ -384,7 +384,8 @@ def test_tick_resumes_a_saved_review_in_a_detached_worktree_and_pushes_to_head_b
             sh(cwd, "git", "add", "-A")
             sh(cwd, "git", "commit", "-q", "-m", "fix")
             if output:
-                Path(output).write_text("Done.\n\n## Checks to verify\nnone\n\nRESULT: fixed\n")
+                Path(output).write_text("## Must fix\n1. adopted — fix.txt — fixed it\n\n"
+                                        "## Checks to verify\nnone\n\nRESULT: fixed\n")
             return {"rc": 0, "status": "success", "outcome": "RESULT: fixed", "reply": "RESULT: fixed",
                     "model": "claude-test", "defer": ""}
         if role == "review":

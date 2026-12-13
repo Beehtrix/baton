@@ -1,0 +1,51 @@
+"""baton/fix_gate.py: the pure parts of the #670 answer gate."""
+import pytest
+
+from baton import fix_gate
+
+
+@pytest.mark.parametrize("rest, expected", [
+    ("baton/fix.py:12 — recoloured", [("path", "baton/fix.py")]),
+    ("`./a.py:3-9`, b.py — x", [("path", "a.py"), ("path", "b.py")]),
+    ("PR description — reworded", [("description",)]),
+    ("TASK: — relation", [("task",)]),
+    ("checks — listed", [("checks",)]),
+    ("fixed it", [("path", "fixed"), ("path", "it")]),
+])
+def test_places_names_the_locations_of_an_adopted_line(rest, expected):
+    assert fix_gate.places(rest) == expected
+
+
+def evaluate(reply, numbers=(1, 2), **given):
+    return fix_gate.evaluate(numbers, reply, **{"paths": set(), "description": False, "task": False,
+                                                "checks": False, **given})
+
+
+def test_a_reply_answering_every_number_leaves_none_unanswered():
+    reply = "## Must fix\n1. adopted — a.py — x\n2. rejected — ADR 0008\n"
+    assert evaluate(reply, paths={"a.py"}) == ([], True)
+
+
+@pytest.mark.parametrize("reply, why", [
+    ("## Must fix\n2. rejected — r\n", "no answer line"),
+    ("## Must fix\n1. rejected — a\n1. rejected — b\n2. rejected — r\n", "answered more than once"),
+    ("## Must fix\n1. rejected —\n2. rejected — r\n", "rejected with no reason"),
+    ("## Must fix\n1. adopted — a.py — x\n2. rejected — r\n", "adopted, but nothing changed at a.py"),
+])
+def test_a_number_without_a_usable_answer_is_unanswered_with_the_reason(reply, why):
+    assert evaluate(reply)[0] == [(1, why)]
+
+
+def test_an_adopted_line_counts_when_its_named_place_was_edited():
+    reply = "## Must fix\n1. adopted — checks — x\n2. adopted — TASK: — y\n"
+    assert evaluate(reply, checks=True, task=True)[0] == []
+    assert [n for n, _ in evaluate(reply, checks=True)[0]] == [2]
+
+
+def test_without_design_drops_answered_ids_and_an_emptied_section():
+    feedback = "## Must fix\n1. a\n\n## Open design findings\nD1.1. one\nD1.2. two\n\n## Nits\nnone"
+    kept = fix_gate.without_design(feedback, {"D1.1"})
+    assert "D1.1." not in kept.split("\n\n", 2)[1] and "D1.2. two" in kept and "## Nits" in kept
+    emptied = fix_gate.without_design(feedback, {"D1.1", "D1.2"})
+    assert "## Open design findings" not in emptied and "## Nits\nnone" in emptied
+    assert "do not answer them again: D1.1, D1.2" in emptied

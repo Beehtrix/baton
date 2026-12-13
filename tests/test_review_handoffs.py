@@ -1168,3 +1168,13 @@ def test_only_a_review_fix_step_on_a_main_based_pr_compares_failures_with_the_ba
     monkeypatch.setattr(fix, "fix_pr", lambda runner, *a, **k: (seen.append(runner.compare_base), 80)[1])
     loop.run(fixer="grok")
     assert seen == [compares]
+
+
+def test_the_review_loop_hands_the_fix_runner_the_code_reviews_must_fix_section(loop, monkeypatch):
+    from baton import fix
+    loop.reviews[:] = ["changes"]
+    loop.review_text = "## Must fix\n1. wrong colour\n\n## Nits\nnone"
+    seen = []
+    monkeypatch.setattr(fix, "fix_pr", lambda runner, *a, **k: (seen.append((runner.must_fix, runner.screenshot_must_fix)), 80)[1])
+    loop.run(fixer="grok")
+    assert seen == [("## Must fix\n1. wrong colour", False)]

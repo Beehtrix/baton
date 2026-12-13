@@ -631,6 +631,9 @@ def human_feedback(repo, owner, pr):
 
 # --- one review round and the loop ------------------------------------------------------
 class Review:
+    fix_must_fix = ""   # the code review's Must fix section of the round fixer_feedback just read (#670)
+    fix_shot_must_fix = False   # the screenshot review has Must fix items too
+
     @session.scoped
     def __init__(self, env, hooks, pr, wt, issue="", fixed_by=""):
         env = session.resolve(env)
@@ -982,6 +985,7 @@ class Review:
                 self.save_binding(feedback_waiting="")
                 cap = int(self.env.config.scheduling.review_context_max_chars or 20000)
                 open_block = f"## Open design findings\n{design_findings.block(self.design)}" if self.design else ""
+                self.fix_must_fix, self.fix_shot_must_fix = must_fix_section(code), bool(must_fix_section(shots))
                 try:
                     return fix_round_feedback(code, shots, cap, open_block, bool(screenshot or open_block)), None
                 except (DesignOverflow, MustFixOverflow) as overflow:
@@ -1925,6 +1929,7 @@ class Review:
                     fixer_round = self.values["fixer_round"] = str(round)
                 self.values["fixer"] = fixer
                 self.save()
+                runner.must_fix, runner.screenshot_must_fix = self.fix_must_fix, self.fix_shot_must_fix   # #670
                 rc = fix.fix_pr(runner, pr, wt, fixer, f"the reviewer agent (round {round})", feedback, fix_head)
             resuming_fix = False
             if rc == 75:
