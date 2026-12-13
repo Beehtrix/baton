@@ -14,7 +14,7 @@ import pytest
 from baton import (advisor, agents, claude_cli, config, credentials, dispatch, pick, quota, quota_worker,
                    retrospective_analyst, session, settle)
 from baton.config import ROUTE_ROLES
-from conftest import full_text
+from conftest import full_text, with_github_app
 from test_adapter_capabilities import STUB_STREAM, with_stub
 from test_agents import CODEX_STREAM, FAKE_CLI, claude_stream, install_fake_clis
 
@@ -56,8 +56,10 @@ def host(tmp_path, monkeypatch):
             self.root, self.fake, self.state, self.logs, self.env_file, self.wt = tmp_path, fake, state, logs, env_file, wt
             self.configure(env_file)
 
-        def configure(self, path):
+        def configure(self, path, app_key=None):
             text = with_stub(full_text())
+            if app_key:
+                text = with_github_app(text, app_key)
             source = tmp_path / "config.toml"
             source.write_text(with_env_file(text, path) if path else text)
             cfg = config.load(source, home=home)
@@ -111,6 +113,22 @@ def test_every_dispatched_claude_role_gets_the_token(host, role):
     runner_log = logged(host.logs)
     assert "start t (claude" in runner_log
     assert TOKEN not in args and TOKEN not in runner_log
+
+
+APP_KEY = "BATON_AGENT_APP_KEY"
+
+
+def test_the_child_gets_the_configured_app_key_path_as_configured(host, tmp_path):
+    host.configure(host.env_file, app_key=tmp_path / "cfg" / ".." / "keys" / "app.pem")   # not resolved
+    host.dispatch("claude", "review")
+    assert host.child_env()[APP_KEY] == str(tmp_path / "cfg" / ".." / "keys" / "app.pem")
+
+
+def test_without_an_app_the_child_has_no_app_key_even_from_the_runner_environment(host, monkeypatch):
+    monkeypatch.setenv(APP_KEY, "/stale/app.pem")
+    host.configure(host.env_file)
+    host.dispatch("claude", "review")
+    assert APP_KEY not in host.child_env()
 
 
 @pytest.mark.parametrize("vendor", ["codex", "grok", "stub"])

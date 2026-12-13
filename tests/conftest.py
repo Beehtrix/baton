@@ -146,6 +146,11 @@ def full_text(baseline=None, equal_caps=True):
     return head + '[[repos]]\n' + entry + '\n' + tail
 
 
+def with_github_app(text, key_file, bot="baton-runner[bot]", extra=""):
+    """TEXT with a `[github_app]` table naming KEY_FILE; EXTRA is more lines of that table."""
+    return text + f'\n[github_app]\napp_id = 424242\nkey_file = "{key_file}"\nbot_login = "{bot}"\n{extra}'
+
+
 def without_tier_tables(text):
     """TEXT without the baseline's `[models.routes.<role>_light|heavy]` tables, for a test that adds its own."""
     return re.sub(r'\[models\.routes\.\w+_(?:light|heavy)\]\n(?:(?!\[|\n#).*\n)*\n?', '', text)

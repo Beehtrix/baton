@@ -34,14 +34,16 @@ decision=$(printf '{"tool_name":"Write","tool_input":{"content":"by=grok"}}' \
 [[ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$decision")" == deny ]] || fail "guard deny with a closed stderr pipe"
 [[ -s "$STATE/guard.log" ]] || fail "guard.log missing with BATON_AGENT_LOGS set"
 # Implementers commit but never push or write to GitHub; a spec reviewer is read-only.
-guard_decision() {   # ROLE TOOL_JSON -> deny, or none when the guard stays silent
+guard_field() {   # FIELD ROLE TOOL_JSON -> the hook output's field, none when the guard stays silent
   local out d
   # A hook that exits nonzero is a hook failure, never silence.
-  out=$(printf '%s' "$2" | BATON_AGENT=1 BATON_AGENT_ROLE=$1 BATON_AGENT_WORKTREE="$WT" BATON_AGENT_LOGS="$STATE" \
+  out=$(printf '%s' "$3" | BATON_AGENT=1 BATON_AGENT_ROLE=$2 BATON_AGENT_WORKTREE="$WT" BATON_AGENT_LOGS="$STATE" \
     BATON_AGENT_SCRATCH="${GUARD_SCRATCH-$SCRATCH}" bash "$BIN/guard.sh") || { echo "hook-failed"; return; }
-  d=$(jq -r '.hookSpecificOutput.permissionDecision // empty' <<<"$out") || { echo "parse-failed"; return; }
+  d=$(jq -r ".hookSpecificOutput.$1 // empty" <<<"$out") || { echo "parse-failed"; return; }
   echo "${d:-none}"
 }
+guard_decision() { guard_field permissionDecision "$1" "$2"; }   # ROLE TOOL_JSON -> deny, or none
+guard_reason() { guard_field permissionDecisionReason "$1" "$2"; }
 bash_json() {   # COMMAND -> Bash tool JSON
   jq -nc --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c}}'
 }
@@ -357,6 +359,60 @@ mkdir -p "$H3/proj/wt"
 HOME="$H3" decides glob-abs-root deny dev "$(glob_of '/**/*.env')"
 (cd "$WT" && HOME="$H3" decides grep-unresolvable deny dev "$(grep_of "$WT/loop-a/f")")
 (cd "$WT" && HOME="$H3" decides glob-unresolvable deny dev "$(glob_of '*' "$WT/loop-a/f")")
+# #885: the GitHub App key (BATON_AGENT_APP_KEY) is a secret entry wherever it sits: the configured
+# path (normalized), its link's physical location and its resolved target.
+app_denied() {   # LABEL KEY TOOL_JSON: denied with the variable set, no opinion without it
+  BATON_AGENT_APP_KEY="$2" decides "app-key $1" deny dev "$3"
+  (unset BATON_AGENT_APP_KEY; decides "app-key-unset $1" none dev "$3")
+}
+A="$RT/app"
+mkdir -p "$A/keys" "$A/other"
+: > "$A/keys/app.pem"; ln -s "$A/keys/app.pem" "$A/other/caller-link"
+app_denied read "$A/keys/app.pem" "$(read_of "$A/keys/app.pem")"
+app_denied read-caller-link "$A/keys/app.pem" "$(read_of "$A/other/caller-link")"
+app_denied grep-root "$A/keys/app.pem" "$(grep_of "$A")"
+app_denied glob-root "$A/keys/app.pem" "$(glob_of '*' "$A/keys")"
+# A configured symlink with another basename, in another directory than its target.
+mkdir -p "$A/b/cfg" "$A/b/vault"
+: > "$A/b/vault/app-real.pem"; ln -s "$A/b/vault/app-real.pem" "$A/b/cfg/current.pem"
+app_denied link-read "$A/b/cfg/current.pem" "$(read_of "$A/b/cfg/current.pem")"
+app_denied link-target-read "$A/b/cfg/current.pem" "$(read_of "$A/b/vault/app-real.pem")"
+app_denied link-target-bash "$A/b/cfg/current.pem" "$(bash_json 'cat app-real.pem')"
+# A configured path spelled with `..` is normalized: the directory holding the link is protected.
+mkdir -p "$A/c/cfg" "$A/c/keys" "$A/c/vault"
+: > "$A/c/vault/app.pem"; ln -s "$A/c/vault/app.pem" "$A/c/keys/current.pem"
+app_denied dotdot-grep "$A/c/cfg/../keys/current.pem" "$(grep_of "$A/c/keys")"
+app_denied dotdot-glob "$A/c/cfg/../keys/current.pem" "$(glob_of '*' "$A/c/keys")"
+# A symlinked parent: only the link's physical location is under the physical parent.
+mkdir -p "$A/d/real-cfg" "$A/d/vault"
+: > "$A/d/vault/app.pem"; ln -s real-cfg "$A/d/cfg"; ln -s "$A/d/vault/app.pem" "$A/d/real-cfg/current.pem"
+app_denied parent-grep "$A/d/cfg/current.pem" "$(grep_of "$A/d/real-cfg")"
+app_denied parent-glob "$A/d/cfg/current.pem" "$(glob_of '*' "$A/d/real-cfg")"
+# Edit and Write are denied before the scratch allowlist: the key sits in the scratch directory.
+: > "$SCRATCH/app.pem"
+notebook_to() { jq -nc --arg p "$1" '{tool_name:"NotebookEdit",tool_input:{notebook_path:$p,new_source:"a"}}'; }
+NL=$'\n'
+: > "$SCRATCH/app.pem$NL"
+for tool in Write Edit MultiEdit NotebookEdit; do
+  for f in "$SCRATCH/app.pem" "$SCRATCH/app.pem$NL"; do
+    if [[ $tool == NotebookEdit ]]; then j=$(notebook_to "$f"); else j=$(write_to "$tool" "$f"); fi
+    app_denied "scratch-$tool" "$f" "$j"
+    reason=$(BATON_AGENT_APP_KEY="$f" guard_reason dev "$j")
+    [[ $reason == *"secrets are off limits"* ]] || fail "app-key $tool write reason: $reason"
+  done
+done
+# A key path ending in a newline: the trailing newline of the tool's path is kept, in the Bash command too.
+app_denied bash-newline-end "$SCRATCH/app.pem$NL" "$(bash_json "cat $SCRATCH/app.pem$NL")"
+# Bash: the path, an entry, a basename or the variable name, as fixed strings.
+app_denied bash-path "$A/keys/app.pem" "$(bash_json "cat $A/keys/app.pem")"
+app_denied bash-basename "$A/keys/app.pem" "$(bash_json 'cat app.pem')"
+app_denied bash-variable "$A/keys/app.pem" "$(bash_json 'echo $BATON_AGENT_APP_KEY')"
+RX='app.key+[1]'
+BATON_AGENT_APP_KEY="$A/$RX" decides app-key-regex-lookalike none dev "$(bash_json 'cat appXkeyy1')"
+BATON_AGENT_APP_KEY="$A/$RX" decides app-key-regex-literal deny dev "$(bash_json "cat $RX")"
+# Empty is unset; an unresolvable path denies like an unresolvable secret directory.
+BATON_AGENT_APP_KEY= decides app-key-empty none dev "$(read_of "$WT/sub/f")"
+BATON_AGENT_APP_KEY="$WT/loop-a/k" decides app-key-unresolvable deny dev "$(read_of "$WT/sub/f")"
 # Where GNU `realpath -m` exists, resolve_path agrees with it (loops excluded: it fails there).
 if realpath -m / >/dev/null 2>&1; then
   eval "$(sed -n '/^resolve_path() {/,/^}/p' "$BIN/guard.sh")"

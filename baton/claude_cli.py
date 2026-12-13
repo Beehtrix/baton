@@ -35,6 +35,7 @@ RUNS_STEM = "runs"
 LOG_SUFFIX = ""
 CONFIG_FIELDS = frozenset({"fallback_models", "quota_probe_model", "env_file"})
 OAUTH_KEY = "CLAUDE_CODE_OAUTH_TOKEN"
+APP_KEY_ENV = "BATON_AGENT_APP_KEY"   # the App key file's path for bin/guard.sh, never its contents
 BUSY_RERUN = False
 REQUIRES_CACHE_DIRS = False
 COMMIT_MARKERS = ()
@@ -227,7 +228,7 @@ def verify_unset_names(extra_env):
     EXTRA_ENV is the run's request environment (credentials, telemetry)."""
     return sorted({"BATON_AGENT", "BATON_AGENT_ROLE", "BATON_AGENT_WORKTREE", "BATON_AGENT_SCRATCH",
                    "BATON_AGENT_REPO", "BATON_AGENT_LOGS", "BATON_AGENT_VERIFY", "BATON_AGENT_VERIFY_REQUEST",
-                   "BATON_GUARD", OAUTH_KEY, "CLAUDE_CODE_SUBAGENT_MODEL", *extra_env})
+                   "BATON_GUARD", APP_KEY_ENV, OAUTH_KEY, "CLAUDE_CODE_SUBAGENT_MODEL", *extra_env})
 
 
 def launch_problem(settings):
@@ -257,8 +258,12 @@ def run(req):
                     BATON_AGENT_SCRATCH=req.scratch,
                     BATON_AGENT_REPO=req.repo, BATON_AGENT_LOGS=str(req.log.parent), **req.env)
     env["BATON_GUARD"] = str(code_root() / "bin" / "guard.sh")   # overrides anything inherited
-    for name in ("BATON_AGENT_VERIFY", "BATON_AGENT_VERIFY_REQUEST"):
+    for name in ("BATON_AGENT_VERIFY", "BATON_AGENT_VERIFY_REQUEST", APP_KEY_ENV):
         env.pop(name, None)   # inherited values never stand in for this run's
+    from . import session
+    app = session.resolve().config.github_app
+    if app:
+        env[APP_KEY_ENV] = str(app.key_file)   # as configured, for guard.sh (ADR 0047); never the key's contents
     if req.verify_request:
         env["BATON_AGENT_VERIFY"] = str(verify_launcher())
         env["BATON_AGENT_VERIFY_REQUEST"] = req.verify_request

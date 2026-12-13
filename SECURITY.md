@@ -45,6 +45,16 @@ files, not symlinks: the guard protects only paths inside those directories, so 
 target elsewhere is not protected. The guard checks `Read`, `Grep` and `Glob` calls; Bash
 commands such as `rg` or `find` are not filtered.
 
+The GitHub App key file (`[github_app] key_file`) is a secret entry of its own, wherever it sits:
+the runner hands the configured path to Claude's guard as `BATON_AGENT_APP_KEY`, and the guard
+denies `Read`, `Grep`, `Glob`, `Edit`, `Write`, `NotebookEdit` and `MultiEdit` on it, even in the
+scratch directory. When the key is configured through a symlink, the link, its directory and its
+target are all protected. Bash filtering covers only commands that name the path, its target,
+either basename or the variable; a command that reaches the key without naming it is not caught.
+Minted installation tokens are held in the runner's memory (`baton/github_app.py` `AppTokens`);
+they are not written to disk or given to agents. Code running under the runner's account can still
+reach the key file (ADR 0047, #756).
+
 Host-side verify and gate hooks keep their definitions outside a PR, but execute the code being
 tested. They do not create an execution sandbox. Review the first runs with `auto_merge = false`.
 
