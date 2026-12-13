@@ -51,7 +51,7 @@ def test_no_eligible_checks_preserve_the_code_verdict(loop, section, resume):
             pending = Path(loop.env["STATE"], f"review-pending-{PR}")
             pending.write_text("".join(line for line in pending.read_text().splitlines(keepends=True)
                                        if not line.startswith("screenshot_checks=")))
-    loop.gh.set(body=f"Refs #297\n\n{section}")
+    loop.gh.set(body=f"Closes #297\n\n{section}")
     if resume == "fresh":
         assert loop.run(fixer="grok", SCREENSHOT_REVIEW="1") == 0
         assert roles(loop) == ["review"]
@@ -162,7 +162,7 @@ def test_screenshot_review_is_skipped_and_the_code_review_keeps_its_outcome(loop
     if case == "setting off":
         overrides = {}
     elif case == "checks none":
-        body = "Refs #297\n\n## Checks to verify\nnone\n"
+        body = "Closes #297\n\n## Checks to verify\nnone\n"
     elif case == "owner pr in the pool":
         loop.gh.set(headRefName="owner/issue-1", author={"login": "owner"})
     else:
@@ -234,7 +234,7 @@ def test_a_pr_with_no_checks_gets_no_screenshot_review_whoever_reviewed_the_code
     if reviewer == "codex":   # Codex wrote it, so its review needs another model (ADR 0002)
         write_codex(loop, "gpt-6.1-terra")
     shoot(loop, "01-library-390.png")
-    loop.gh.set(body="Refs #297\n\n## Checks to verify\nnone\n")
+    loop.gh.set(body="Closes #297\n\n## Checks to verify\nnone\n")
     loop.reviews = ["pass"]
     assert loop.run(fixer="grok", SCREENSHOT_REVIEW="1") == 0
     assert [(a["vendor"], a["role"]) for a in loop.agents] == [(reviewer, "review")]
@@ -1019,7 +1019,7 @@ def test_the_screenshot_snapshot_controls_the_prompt_and_merge_after_a_body_edit
             edit_pending = False
             # If there is a separate body read, let it see the old checks before the edit.
             before_edit = call(*args, **kwargs) if args[-2:] == ("--jq", ".body") else None
-            loop.gh.set(body=f"Refs #297\n\n## Checks to verify\n{checks}\n")
+            loop.gh.set(body=f"Closes #297\n\n## Checks to verify\n{checks}\n")
             if before_edit is not None:
                 return before_edit
         result = call(*args, **kwargs)

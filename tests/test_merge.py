@@ -475,7 +475,8 @@ def test_gate_own_read_drops_the_check_of_a_carried_finding_after_the_first_read
     assert "D1.1: a.css: bottom 24 px" in run.texts["PR #335 needs a manual check"]
 
 
-def test_gate_takes_carried_findings_and_never_merges_when_their_check_is_gone(monkeypatch):
+def test_gate_takes_carried_findings_and_never_merges_when_their_check_is_gone(gh, monkeypatch):
+    gh.set(headRefName="owner/fix")
     monkeypatch.setattr(pr_helpers, "body", lambda pr, **kw: CLEAN)
     assert pr_helpers.gate("335", carried=[FINDING])["action"] == "manual_checks"
     monkeypatch.setattr(pr_helpers, "preflight", lambda pr: None)
@@ -605,7 +606,7 @@ def test_auto_merge_off_lists_what_is_left_in_the_handoff_and_the_caption(run, v
 
 
 def test_a_description_closing_the_wrong_issue_queues_a_metadata_review(run):
-    run.gh.set(body="Refs #297\nThis PR does not close #297.\n\n## Checks to verify\nnone")
+    run.gh.set(headRefName="owner/fix", body="Refs #297\nThis PR does not close #297.\n\n## Checks to verify\nnone")
     run.go()
     assert not run.merged() and run.labelled("agent-review") and not run.labelled("ready-for-human")
     assert any("merge preflight blocked" in line for line in run.log())
@@ -613,20 +614,83 @@ def test_a_description_closing_the_wrong_issue_queues_a_metadata_review(run):
 
 def test_a_preflight_invalid_live_body_queues_review_instead_of_merge(run):
     # Same live defect a rejected description request can leave: partial with no Acceptance advanced.
-    run.gh.set(body="Refs #297\n\n## Checks to verify\nnone\n", commits=[], closingIssuesReferences=[])
+    run.gh.set(headRefName="owner/fix", body="Refs #297\n\n## Checks to verify\nnone\n", commits=[], closingIssuesReferences=[])
     run.go()
     assert not run.merged() and run.labelled("agent-review") and not run.labelled("ready-for-human")
     assert any("Acceptance advanced" in line for line in run.log())
 
 
 def test_the_gate_reads_the_live_description_after_ci(run, monkeypatch):
-    run.gh.set(body=PARTIAL, closingIssuesReferences=[])
+    run.gh.set(headRefName="owner/fix", body=PARTIAL, closingIssuesReferences=[])
     def unsafe_after_ci(self, minutes):
         run.gh.set(closingIssuesReferences=[{"number": 297}])
         return True
     monkeypatch.setattr(merge.Merger, "ci_green", unsafe_after_ci)
     run.go()
     assert not run.merged() and run.labelled("agent-review")
+
+
+MARKED = "<!-- baton-task issue=297 completion=partial -->\n\nRefs #297\n\n"
+GONE = {"id": "D2.1", "checks": ["A check the body no longer lists."], "text": "b.css: gap"}
+PARTIAL_TASK_PRS = {
+    "marker": dict(headRefName="owner/fix", body=MARKED + "## Acceptance advanced\n- item one\n\n## Checks to verify\nnone\n"),
+    "markerless task branch, no checks section": dict(headRefName="agent/issue-297", body="Refs #297"),
+    "pending manual check": dict(headRefName="cursor/issue-297", body=MARKED + "## Checks to verify\n" + TWO + "\n"),
+}
+
+
+def assert_partial_task_handed_off(run):
+    assert run.labelled("ready-for-human") and not run.merged() and not run.labelled("agent-review")
+    assert "dev_too_large" in run.texts[f"PR #{PR} is a partial task PR"]
+    assert "ADR 0043" in run.texts[f"PR #{PR} is a partial task PR"]
+
+
+@pytest.mark.parametrize("fields", PARTIAL_TASK_PRS.values(), ids=PARTIAL_TASK_PRS)
+def test_a_partial_task_pr_goes_to_the_owner_as_dev_too_large(run, fields):
+    run.gh.set(commits=[], closingIssuesReferences=[], **fields)
+    run.go()
+    assert_partial_task_handed_off(run)
+
+
+def test_a_partial_task_pr_with_an_orphaned_design_finding_is_not_handed_off_under_another_reason(run):
+    screenshot = {"checks": TWO, "comment": verdicts("1. broken", "2. verified"), "design": [GONE]}
+    run.gh.set(headRefName="owner/fix", body=CLEAN.replace("none", TWO))
+    run.go(screenshot=screenshot)   # control: a task-less PR takes the orphaned-finding handoff
+    assert "D2.1: b.css: gap" in run.texts["PR #335 needs a manual check"] and not run.merged()
+    run.texts.clear()
+    run.gh.set(**PARTIAL_TASK_PRS["pending manual check"], commits=[], closingIssuesReferences=[])
+    run.go(screenshot=screenshot)
+    assert_partial_task_handed_off(run)
+    assert list(run.texts) == [f"PR #{PR} is a partial task PR"]
+
+
+def test_a_task_pr_that_turns_partial_at_the_post_update_recheck_goes_to_the_owner(run, monkeypatch):
+    monkeypatch.setattr(merge.time, "sleep", lambda s: None)
+    run.gh.set(mergeStateStatus="BEHIND", headRefOid=OLD, update_heads=[NEW], after_update_status="CLEAN")
+    run.greens = [True, True]
+    real_gh = pr_helpers.gh
+
+    def after_update(*args, **kwargs):
+        if args[:2] == ("pr", "update-branch"):
+            run.gh.set(**PARTIAL_TASK_PRS["markerless task branch, no checks section"], headRefOid=NEW,
+                       mergeStateStatus="CLEAN")
+        return real_gh(*args, **kwargs)
+    monkeypatch.setattr(pr_helpers, "gh", after_update)
+    run.go()
+    assert any(c[:2] == ["pr", "update-branch"] for c in run.gh.calls())
+    assert_partial_task_handed_off(run)
+
+
+def test_an_owner_pr_saying_refs_that_is_not_a_task_pr_still_merges(run):
+    run.gh.set(headRefName="owner/fix", body=PARTIAL, commits=[], closingIssuesReferences=[])
+    run.go()
+    assert run.merged() and not run.labelled("ready-for-human")
+
+
+def test_a_complete_task_pr_still_merges(run):
+    run.gh.set(headRefName="agent/issue-297", body=CLEAN)
+    run.go()
+    assert run.merged() and not run.labelled("ready-for-human")
 
 
 # --- the task behind the PR -----------------------------------------------------------------
@@ -1497,10 +1561,10 @@ def test_a_pr_handoff_does_not_label_the_issue(run):
 # --- review round 1 of #650 ---
 
 def test_a_merged_partial_slice_with_a_dirty_worktree_keeps_it_through_the_runners_own_merge(run):
-    run.gh.set(body=PARTIAL, open_prs=[], closingIssuesReferences=[])
+    squashed(run, closingIssuesReferences=[])   # settled from the already-merged PR until #731 removes partial settlement
     (run.wt / "dirty.txt").write_text("x")
-    run.go()
-    assert run.merged() and run.wt.exists() and (run.wt / "dirty.txt").exists()
+    assert not run.merger().finish_merged_task()
+    assert run.wt.exists() and (run.wt / "dirty.txt").exists()
     assert not queued(run)
 
 
@@ -1553,35 +1617,24 @@ def pr_review_checkout(run):
 
 
 def test_a_partial_slice_keeps_agent_wip_until_its_settlement_succeeds(run):
-    run.gh.set(body=PARTIAL, open_prs=[], closingIssuesReferences=[])
+    squashed(run, closingIssuesReferences=[])
     (run.wt / "dirty.txt").write_text("x")
-    run.go()
+    assert not run.merger().finish_merged_task()
     assert not [c for c in run.gh.calls() if c[:2] == ["issue", "edit"] and "agent-wip" in c]
 
 
-def test_an_inherited_child_keeps_agent_wip_when_its_branch_moves_after_merge(run, monkeypatch):
+def test_an_inherited_child_keeps_agent_wip_when_its_branch_moves_after_merge(run):
     head = sh(run.wt, "git", "rev-parse", "HEAD")
     branch_ref = "refs/heads/cursor/issue-297"
-    run.gh.set(body=PARTIAL, closingIssuesReferences=[], headRefOid=head,
-               parents={"297": {"number": 7}}, issue_labels={"297": ["agent-wip"]})
-    gh = pr_helpers.gh
-    remote_heads = []
+    squashed(run, closingIssuesReferences=[], headRefOid=head,   # settled from the already-merged PR (#731 removes it)
+             parents={"297": {"number": 7}}, issue_labels={"297": ["agent-wip"]})
+    moved_head = other_commit(run, branch_ref, parent=head)
 
-    def move_branch_after_merge(*args, **kwargs):
-        result = gh(*args, **kwargs)
-        if args[:2] == ("pr", "merge") and result.returncode == 0:
-            remote_heads.append(other_commit(run, branch_ref, parent=head))
-        return result
+    assert not run.merger().finish_merged_task()
 
-    monkeypatch.setattr(pr_helpers, "gh", move_branch_after_merge)
-    run.go()
-
-    assert run.gh.pr["state"] == "MERGED"
-    assert not run.wt.exists()
-    [moved_head] = remote_heads
     assert origin_ref(run, branch_ref) == moved_head
     assert "issue edit agent-wip" not in run.events
-    assert any(line.endswith(f"PR #{PR}: task recovery will retry") for line in run.log())
+    assert not any(c[:2] == ["issue", "edit"] and "agent-wip" in c for c in run.gh.calls())
 
 
 def test_a_dirty_pr_review_checkout_of_a_non_agent_branch_survives_a_partial_merge(run):

@@ -86,8 +86,8 @@ def written_context(loop):
 
 
 @pytest.mark.parametrize("pr_body,issue_body,tracker", [
-    ("Refs #297\nper ADR-129", "no adr here", issue(11, "Impl", "implements ADR-129")),
-    ("Refs #297", "per ADR 0129", issue(12, "Decision 3 (ADR-129)", ""))],
+    ("Closes #297\nper ADR-129", "no adr here", issue(11, "Impl", "implements ADR-129")),
+    ("Closes #297", "per ADR 0129", issue(12, "Decision 3 (ADR-129)", ""))],
     ids=["adr on the pr only", "adr on the issue only"])
 def test_the_review_context_lists_issues_for_an_adr_cited_on_the_pr_or_the_linked_issue(
         review_loop, pr_body, issue_body, tracker):
@@ -99,7 +99,7 @@ def test_the_review_context_lists_issues_for_an_adr_cited_on_the_pr_or_the_linke
 
 
 def test_the_review_context_has_no_block_when_nothing_cites_an_adr(review_loop):
-    review_context(review_loop, "Refs #297", "plain", [issue(11, "ADR-129")])
+    review_context(review_loop, "Closes #297", "plain", [issue(11, "ADR-129")])
     [text] = written_context(review_loop)
     listed = [call for call in review_loop.gh.calls() if call[:2] == ["issue", "list"]]
     assert BLOCK not in text and not listed
@@ -108,7 +108,7 @@ def test_the_review_context_has_no_block_when_nothing_cites_an_adr(review_loop):
 @pytest.mark.parametrize("failing", ["issue-list", "issue-body"])
 def test_a_failed_issue_list_or_linked_issue_read_fails_the_round_before_a_reviewer_runs(review_loop, failing):
     review_loop.gh.fail(failing)
-    runner, outcome = review_context(review_loop, "Refs #297\nADR-129", "ADR 0129", [issue(11, "ADR-129")])
+    runner, outcome = review_context(review_loop, "Closes #297\nADR-129", "ADR 0129", [issue(11, "ADR-129")])
     assert outcome == "RESULT: failed listing open issues for ADR tracking"
     assert runner.fail_reason == "review_adr_tracking_failed"
     assert review_loop.agents == [] and written_context(review_loop) == []

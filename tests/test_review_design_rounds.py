@@ -9,7 +9,7 @@ from test_review_answers import REJECT
 from test_review_design import FOUND, answered
 
 CHECK = "The library at 390 px and 1280 px."
-NO_CHECKS_BODY = "Refs #297\n\n## Checks to verify\nnone\n"
+NO_CHECKS_BODY = "Closes #297\n\n## Checks to verify\nnone\n"
 D11 = f"D1.1. checks {CHECK} — a.css: bottom 24 px vs top 18 px; unequal optical gap; cut bottom padding to 18 px"
 D12 = f"D1.2. checks {CHECK} — c.css: label 2 px low; baseline off; align to the icon"
 D21 = f"D2.1. checks {CHECK} — b.css: gap 4 px; crowded; use 8 px"

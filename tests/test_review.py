@@ -39,7 +39,7 @@ def loop(gh, worktree, tmp_path, monkeypatch):
            "REPO_DIR": str(worktree.repo), "MAX_VERIFY_FIXES": "2", "ISSUE": "297"}
     head = sh(worktree.wt, "git", "rev-parse", "HEAD")
     gh.set(headRefName="cursor/issue-297", baseRefName="main", author={"login": "grok"}, title="T",
-           body="Refs #297", comments=[], reviews=[], labels=[], state="OPEN", headRefOid=head)
+           body="Closes #297", commits=[], closingIssuesReferences=[{"number": 297}], comments=[], reviews=[], labels=[], state="OPEN", headRefOid=head)
     monkeypatch.setenv("CURSOR_BRANCH_RE", "^cursor/")
     monkeypatch.setenv("CURSOR_LOGIN_RE", "^grok$")
 
@@ -808,12 +808,25 @@ def test_a_preflight_invalid_body_is_must_fix_in_the_review_context(loop):
     # After a rejected description request the live body can stay preflight-invalid; the next
     # review must see the exact runner reason under <runner-preflight>.
     reason = "partial PR body has no `## Acceptance advanced` item; a slice must meet at least one acceptance item of its issue"
-    loop.gh.set(body="Refs #297\n\n## Checks to verify\nnone\n", commits=[], closingIssuesReferences=[])
+    loop.gh.set(headRefName="owner/fix", body="Refs #297\n\n## Checks to verify\nnone\n", commits=[], closingIssuesReferences=[])
     loop.reviews = ["pass"]
     assert loop.run(fixer="grok") == 0
     contexts = sorted(Path(loop.env["CTX"]).glob(f"pr-{PR}-review-*.md"))
     assert contexts and f"<runner-preflight>\n{reason}\n" in contexts[0].read_text()
     assert "Report this as one Must fix item of class `other`" in contexts[0].read_text()
+
+
+@pytest.mark.parametrize("fields", [
+    dict(headRefName="cursor/issue-297", body="Refs #297"),   # markerless task branch
+    dict(headRefName="owner/fix", body="<!-- baton-task issue=297 completion=partial -->\n\nRefs #297\n"),
+], ids=["markerless task branch", "marker"])
+def test_a_partial_task_pr_goes_to_the_owner_without_a_review_or_a_fix(loop, monkeypatch, fields):
+    seen = _watch(monkeypatch)
+    loop.gh.set(commits=[], closingIssuesReferences=[], **fields)
+    loop.reviews = ["changes"]
+    loop.run(fixer="grok")
+    assert loop.fixes == [] and loop.merged == [] and loop.agents == [] and loop.reviews == ["changes"]
+    _one_handoff(loop, seen, "dev_too_large")
 
 
 def test_the_review_context_keeps_only_the_comments_that_count_and_cuts_long_ones(gh):
@@ -938,7 +951,7 @@ def test_a_big_diff_runs_the_review_skill_only_when_matt_skills_are_installed(lo
 
 # --- screenshot review (#50) ----------------------------------------------------------------
 
-CHECKS_BODY = "Refs #297\n\n## Checks to verify\n- The library at 390 px and 1280 px.\n"
+CHECKS_BODY = "Closes #297\n\n## Checks to verify\n- The library at 390 px and 1280 px.\n"
 
 
 def shoot(loop, *names):

@@ -1179,6 +1179,10 @@ class Review:
         text += tracking
         try:
             pr_helpers.preflight(pr)
+        except pr_helpers.PartialTask as error:
+            # A task PR must deliver its whole issue in one PR (ADR 0043): no review, no fix.
+            self.handoff("dev_too_large", f"PR #{pr} is a partial task PR", f"{error}. {self.url}")
+            return self.failed(ALREADY, "RESULT: failed partial task PR handed to the owner")
         except ValueError as error:
             text += (f"\n<runner-preflight>\n{error}\nReport this as one Must fix item of class `other`; description-only changes use the "
                      "runner artifact.\n</runner-preflight>\n")

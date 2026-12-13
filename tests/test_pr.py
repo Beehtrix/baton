@@ -101,15 +101,53 @@ def test_gate(gh):
     assert pr.gate(7)["action"] == "manual_checks"
     gh.set(body=BODY)
     assert pr.gate(7) == {"action": "merge"}
-    partial = PARTIAL + "\n\n## Checks to verify\nnone"
-    gh.set(headRefName="cursor/issue-419", body=partial)
+    owner = "Refs #419\n\n## Checks to verify\nnone"   # an owner PR: not a task PR, so ordinary preflight applies
+    gh.set(headRefName="owner/fix", body=owner)
     result = pr.gate(7)
     assert result["action"] == "queue_review" and "Acceptance advanced" in result["reason"]
-    gh.set(body=partial + "\n\n## Acceptance advanced\n- one item\n\nThis does not close #419.")
+    gh.set(body=owner + "\n\n## Acceptance advanced\n- one item\n\nThis does not close #419.")
     result = pr.gate(7)
     assert result["action"] == "queue_review" and "closing keywords" in result["reason"]
     gh.fail("view")
     assert pr.gate(7)["action"] == "manual_checks"
+
+
+@pytest.mark.parametrize("branch, body", [
+    ("cursor/issue-419", PARTIAL),   # the marker, no checks section
+    ("agent/issue-419", "Refs #419"),   # markerless task branch
+    ("owner/fix", PARTIAL + "\n\n## Checks to verify\n- look"),   # a marker on an owner branch, pending check
+])
+def test_gate_returns_partial_task_before_checks_and_preflight(gh, branch, body):
+    gh.set(headRefName=branch, body=body, commits=[], closingIssuesReferences=[])
+    result = pr.gate(7)
+    assert result["action"] == "partial_task" and "ADR 0043" in result["reason"]
+
+
+def test_preflight_raises_partial_task_before_the_slice_rules(gh):
+    gh.set(headRefName="agent/issue-419", body="Refs #419", commits=[], closingIssuesReferences=[])
+    with pytest.raises(pr.PartialTask):
+        pr.preflight(7)
+    gh.set(headRefName="owner/fix", body="Refs #419")
+    with pytest.raises(ValueError, match="Acceptance advanced") as error:
+        pr.preflight(7)
+    assert not isinstance(error.value, pr.PartialTask)
+
+
+def test_gate_hands_off_a_partial_task_found_by_its_own_preflight(gh, monkeypatch):
+    gh.set(headRefName="cursor/issue-242", body=BODY, commits=[], closingIssuesReferences=[])
+
+    def partial(number, **kwargs):
+        raise pr.partial_task_error(number)
+    monkeypatch.setattr(pr, "preflight", partial)
+    result = pr.gate(7)
+    assert result["action"] == "partial_task" and "ADR 0043" in result["reason"]
+
+
+def test_gate_keeps_the_body_when_the_branch_cannot_be_read(gh, monkeypatch):
+    gh.set(headRefName="cursor/issue-242", body=BODY, commits=[], closingIssuesReferences=[])
+    real = pr.view
+    monkeypatch.setattr(pr, "view", lambda number, fields, **kw: None if fields == "headRefName" else real(number, fields, **kw))
+    assert pr.gate(7) == {"action": "manual_checks", "body": pr.body(7)}
 
 
 # --- the checks section under either name (#94) ----------------------------------------
@@ -340,8 +378,10 @@ def test_cli_prints_json_and_keeps_exit_codes(gh, dirs, monkeypatch, capsys):
     gh.set(headRefName="cursor/issue-297", body="Refs #297", commits=[], closingIssuesReferences=[])
     assert pr.main(["relation", "335"]) == 0
     assert json.loads(capsys.readouterr().out) == {"issue": "297", "completion": "partial"}
+    gh.set(headRefName="owner/fix")   # a task PR would stop at the partial-task rule first
     assert pr.main(["preflight", "335"]) == 1
     assert "Acceptance advanced" in capsys.readouterr().err
+    gh.set(headRefName="cursor/issue-297")
     assert pr.main(["checks-none", "335"]) == 1
     assert pr.main(["apply-body", "335", str(ctx / "none.md")]) == 0
     assert json.loads(capsys.readouterr().out) == {"changed": False}

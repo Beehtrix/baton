@@ -412,12 +412,24 @@ def issue_history(repo, issue):
     return list(by_number.values())
 
 
+class PartialTask(ValueError):
+    """The live PR is a partial task PR: a task PR must deliver its whole issue in one PR (ADR 0043)."""
+
+
+def partial_task_error(pr):
+    return PartialTask(f"PR #{pr} is a partial task PR, but a task PR must deliver its whole issue in one PR "
+                       "(ADR 0043); the owner splits the issue or edits the PR")
+
+
 def preflight(pr, *, backoff=BACKOFF):
     """Check the live PR again before merging: legacy or externally edited bodies may
-    contain closing keywords even after a reviewer accepted the code. Raises ValueError."""
+    contain closing keywords even after a reviewer accepted the code. Raises ValueError,
+    PartialTask for a partial task PR (checked first, before the partial-slice rules)."""
     data = view(pr, "headRefName,body,commits,closingIssuesReferences", **retry(backoff))
     if data is None:
         raise ValueError(f"cannot read PR #{pr}")
+    if pr_contract.partial_task(data.get("body"), data.get("headRefName")):
+        raise partial_task_error(pr)
     pr_contract.preflight(data)
 
 
@@ -585,6 +597,19 @@ def checks_none(text):
     return checks.is_none(text)
 
 
+def partial_task_gate(pr, current, *, backoff=BACKOFF):
+    """The `partial_task` gate answer when the live PR (description CURRENT) is a partial task PR;
+    `manual_checks` when its branch cannot be read; None otherwise."""
+    if current is None:
+        return None
+    branch = view(pr, "headRefName", **retry(backoff))
+    if branch is None:
+        return {"action": "manual_checks", "body": current}
+    if pr_contract.partial_task(current, branch.get("headRefName")):
+        return {"action": "partial_task", "reason": str(partial_task_error(pr))}
+    return None
+
+
 def gate(pr, cleared=None, carried=None, queueable=None, *, backoff=BACKOFF):
     """After green CI: merge, hand off for a manual check, or queue a metadata review
     when the live description would close the wrong issue (preflight).
@@ -597,6 +622,9 @@ def gate(pr, cleared=None, carried=None, queueable=None, *, backoff=BACKOFF):
     exactly those checks.
     A checks handoff includes the body that caused it, when it could be read."""
     current = body(pr, **retry(backoff))
+    partial = partial_task_gate(pr, current, backoff=backoff)
+    if partial is not None:
+        return partial
     if current is None:
         return {"action": "manual_checks"}
     listed = checks.items(current)   # none unless the body has exactly one checks section
@@ -609,6 +637,8 @@ def gate(pr, cleared=None, carried=None, queueable=None, *, backoff=BACKOFF):
         return {"action": "manual_checks", "body": current}
     try:
         preflight(pr, **retry(backoff))
+    except PartialTask as error:
+        return {"action": "partial_task", "reason": str(error)}
     except ValueError as error:
         return {"action": "queue_review", "reason": str(error)}
     return {"action": "merge"}

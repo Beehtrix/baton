@@ -851,7 +851,7 @@ def test_feedback_must_match_the_revision_and_bodies_the_runner_reviewed(loop, m
     if change == "issue":
         loop.after["review"] = lambda: loop.gh.set(headRefName="cursor/issue-298", body="Refs #298")
     if change == "screenshot":
-        loop.gh.set(body="Refs #297\n\n## Checks to verify\n- Check the layout")
+        loop.gh.set(body="Closes #297\n\n## Checks to verify\n- Check the layout")
         loop.screens = ["changes"]
 
     def replace_comment(*args, **kwargs):
