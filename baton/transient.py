@@ -1,4 +1,4 @@
-"""Transient failure classifier for gh and git push output (ADR 0052)."""
+"""Shared transient failure classifier for gh, git push and git fetch (ADR 0052)."""
 
 import re
 
@@ -20,7 +20,15 @@ PUSH_REJECTED = re.compile(
     r"|could not read username|invalid username or password|protected branch update failed",
     re.IGNORECASE)
 
-_SECONDARY_RATE_LIMIT = re.compile(r"secondary rate limit", re.IGNORECASE)
+# A `git fetch` transport failure (#453); a 4xx URL answer is permanent.
+NETWORK = re.compile(
+    r"Could not resolve host|Failed to connect|Connection timed out|Operation timed out|Connection reset"
+    r"|Connection refused|\bSSL[_ ](?:connect|read|write|error|SYSCALL)|OpenSSL (?:SSL_|error)"
+    r"|\bTLS (?:connection|handshake)|gnutls_\w+|GnuTLS recv error|early EOF"
+    r"|The remote end hung up unexpectedly|The requested URL returned error: 5\d\d", re.IGNORECASE)
+PERMANENT = re.compile(r"The requested URL returned error: 4\d\d")
+
+_SECONDARY_RATE_LIMIT =re.compile(r"secondary rate limit", re.IGNORECASE)
 _GH_CLIENT_ERROR = re.compile(r"HTTP 4\d\d")
 _PUSH_CLIENT_ERROR = re.compile(r"(?:HTTP |The requested URL returned error: )4\d\d\b", re.IGNORECASE)
 
@@ -41,3 +49,13 @@ def push_transient(stderr):
     if _PUSH_CLIENT_ERROR.search(text) and not _SECONDARY_RATE_LIMIT.search(text):
         return False
     return bool(PUSH_TRANSIENT.search(text))
+
+
+def network_failure(stderr):
+    """True when a `git fetch`'s STDERR (text or bytes) names a transport reason (#453).
+    `unable to access` alone is not enough; a 401/403/404 answer is permanent."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    if not stderr or PERMANENT.search(stderr):
+        return False
+    return NETWORK.search(stderr) is not None

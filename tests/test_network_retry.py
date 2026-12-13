@@ -10,7 +10,7 @@ from test_pr import scripted as scripted  # noqa: PLC0414
 from test_spec import ACCEPTED, N, REAL_CI_GREEN, merges, resume_pending, updates
 from test_spec import loop as loop  # noqa: PLC0414
 
-from baton import git_retry, handoff, merge, notify, pr, session, spec
+from baton import git_retry, handoff, merge, notify, pr, session, spec, transient
 from baton.common import Deferred
 
 
@@ -48,7 +48,7 @@ def test_permanent_failures_are_not_transient(stderr):
     ("fatal: unable to access 'https://x/': The requested URL returned error: 404", False),
     ("fatal: unable to access 'https://x/': The requested URL returned error: 401", False)])
 def test_network_failure_names_a_transport_reason(stderr, expected):
-    assert git_retry.network_failure(stderr) is expected
+    assert transient.network_failure(stderr) is expected
 
 
 # --- a lost `pr merge` response counts only at the pinned head ---
@@ -74,14 +74,18 @@ def test_the_final_failure_line_counts_the_tries_of_the_backoff_used(scripted, m
 
 # --- git fetch ---
 
-def fetch(monkeypatch, outcomes, **kw):
+def fetch(monkeypatch, outcomes, *, capture=True, **kw):
     pauses, results = [], list(outcomes)
     monkeypatch.setattr(git_retry, "sleep", pauses.append)
 
     def runner(argv, **options):
         code, err = results.pop(0)
-        return subprocess.CompletedProcess(argv, code, "", err)
-    return git_retry.run(["git", "fetch", "-q", "origin"], runner=runner, capture_output=True, **kw), pauses
+        stdout = b"" if isinstance(err, bytes) else ""
+        return subprocess.CompletedProcess(argv, code, stdout, err)
+
+    if capture:
+        kw["capture_output"] = True
+    return git_retry.run(["git", "fetch", "-q", "origin"], runner=runner, **kw), pauses
 
 
 def test_a_network_fetch_retries_with_the_merge_backoff(monkeypatch):
@@ -98,6 +102,16 @@ def test_a_permanent_fetch_failure_is_not_retried(monkeypatch):
     done, pauses = fetch(monkeypatch, [(128, "fatal: unable to access 'x': The requested URL returned error: 403")],
                          network=True)
     assert done.returncode == 128 and pauses == []
+
+
+@pytest.mark.parametrize("stderr,retried", [
+    (b"fatal: unable to access 'x': Connection reset by peer\n", True),
+    (b"fatal: unable to access 'x': The requested URL returned error: 404\n", False)])
+def test_a_fetch_without_capture_forwards_byte_stderr_and_retries_only_transport_errors(monkeypatch, capfdbinary,
+                                                                                         stderr, retried):
+    done, pauses = fetch(monkeypatch, [(128, stderr), (0, b"")], capture=False, network=True)
+    assert (done.returncode, pauses) == ((0, [pr.MERGE_BACKOFF[0]]) if retried else (128, []))
+    assert capfdbinary.readouterr().err == stderr and done.stderr is None
 
 
 def test_a_network_pause_that_would_end_at_the_deadline_is_not_taken(monkeypatch):
@@ -212,7 +226,7 @@ def test_an_adr_base_branch_read_that_outlasts_the_backoff_hands_off_with_no_rep
     "fatal: repository 'https://github.com/o/tls-gnutls-OpenSSL.git/' not found",
     "fatal: unable to access 'https://x/tls.git/': The requested URL returned error: 404"])
 def test_a_remote_url_with_tls_letters_does_not_make_a_permanent_failure_transient(monkeypatch, stderr):
-    assert git_retry.network_failure(stderr) is False
+    assert transient.network_failure(stderr) is False
     done, pauses = fetch(monkeypatch, [(128, stderr)], network=True)
     assert done.returncode == 128 and pauses == []
 
@@ -221,7 +235,7 @@ def test_a_remote_url_with_tls_letters_does_not_make_a_permanent_failure_transie
                                     "fatal: unable to access 'x': gnutls_handshake() failed: Error in the pull function.",
                                     "fatal: unable to access 'x': SSL_ERROR_SYSCALL, errno 104"])
 def test_tls_errors_are_still_transport_failures(stderr):
-    assert git_retry.network_failure(stderr) is True
+    assert transient.network_failure(stderr) is True
 
 
 @pytest.mark.parametrize("prefix", [("pr", "checks"), ("pr", "update-branch")])

@@ -11,15 +11,11 @@ import subprocess
 import sys
 import time
 
+from . import transient
+
 ATTEMPTS = 3
 BACKOFF = (1, 2)
 LOCK_HELD = re.compile(r"Unable to create '[^\n]*\.lock': File exists")
-NETWORK = re.compile(
-    r"Could not resolve host|Failed to connect|Connection timed out|Operation timed out|Connection reset"
-    r"|Connection refused|\bSSL[_ ](?:connect|read|write|error|SYSCALL)|OpenSSL (?:SSL_|error)"
-    r"|\bTLS (?:connection|handshake)|gnutls_\w+|GnuTLS recv error|early EOF"
-    r"|The remote end hung up unexpectedly|The requested URL returned error: 5\d\d", re.IGNORECASE)
-PERMANENT = re.compile(r"The requested URL returned error: 4\d\d")
 _VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 
 
@@ -36,16 +32,6 @@ def lock_held(stderr):
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", "replace")
     return bool(stderr) and LOCK_HELD.search(stderr) is not None
-
-
-def network_failure(stderr):
-    """True when a `git fetch`'s STDERR (text or bytes) names a transport reason (#453).
-    `unable to access` alone is not enough; a 401/403/404 answer is permanent."""
-    if isinstance(stderr, bytes):
-        stderr = stderr.decode("utf-8", "replace")
-    if not stderr or PERMANENT.search(stderr):
-        return False
-    return NETWORK.search(stderr) is not None
 
 
 def _split(command):
@@ -176,11 +162,11 @@ def run(command, *, runner=None, deadline=None, timeout=None, kill=False, log=No
             elif done.stderr:
                 sys.stderr.write(done.stderr)
             lock = lock_held(done.stderr)
-            net = bool(pauses) and network_failure(done.stderr)
+            net = bool(pauses) and transient.network_failure(done.stderr)
             done.stderr = None
         else:
             lock = kind is not None and lock_held(done.stderr)
-            net = bool(pauses) and network_failure(done.stderr)
+            net = bool(pauses) and transient.network_failure(done.stderr)
         if done.returncode == 0:
             return done
         if lock and locked + 1 < attempts:
