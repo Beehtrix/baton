@@ -40,6 +40,40 @@ REVIEW_ROUND = re.compile(r"^<!-- baton-review\b[^>]*\bround=(\d+)\b")
 OWNER_WORDS_NOTE = "Later items override earlier ones where they conflict."
 
 
+class UpkeepReview(NamedTuple):
+    """The one reviewer round on a conflict merge commit (Review.upkeep): verdict "pass" or
+    "changes", the review text, and the reviewer's vendor and model."""
+    verdict: str
+    findings: str
+    vendor: str
+    model: str
+
+
+class UpkeepReviewFailed(Exception):
+    """The upkeep review could not finish. TRANSIENT: a failed PR read that may recover. VENDOR and
+    MODEL are the attempted reviewer (None when nothing was dispatched)."""
+    def __init__(self, reason, transient, vendor=None, model=None):
+        super().__init__(reason)
+        self.reason, self.transient, self.vendor, self.model = reason, transient, vendor, model
+
+
+@session.scoped
+def upkeep_review(env, hooks, pr, wt, pre_head, merge_head):
+    """One reviewer round on MERGE_HEAD, the merge commit a conflict fix pushed to a handed-off PR
+    (PRE_HEAD is the PR head before it). Deferred when the reviewer cannot run now."""
+    return Review(session.resolve(env), hooks, pr, wt).upkeep(pre_head, merge_head)
+
+
+def reviewer_body(out, review_file):
+    """The review text of a finished reviewer run, defanged; None when it left no artifact."""
+    if review_file is None:
+        reply = defang_markers(out["reply"] or "")
+        return "\n".join(line for line in reply.split("\n") if not MARKER_LINE.match(line)).rstrip("\n")[:REPLY_CAP]
+    if review_file.is_file() and review_file.stat().st_size:
+        return defang_markers(review_file.read_text()).rstrip("\n")
+    return None
+
+
 def continuity_pin(reviewer):
     """Whether this selection retains the reviewer across short blocks (CONTINUITY_PIN)."""
     adapter = agents.ADAPTERS.get(reviewer)
@@ -1136,36 +1170,18 @@ class Review:
             return None, self.failed(reason, "RESULT: failed reading the PR revision for review")
         return data, None
 
-    def run_review(self, round, note, reviewer=None):
-        """One reviewer run; returns OUTCOME. Use the loop's selected reviewer when supplied.
-        The code-review skill (two sub-agents) only pays off on a big diff.
-        Deferred when the reviewer cannot run now."""
-        pr, wt = self.pr, self.wt
-        self.hooks.round = round
-        head = git(wt, "rev-parse", "HEAD") or ""
-        if not self.seed():
-            return self.failed("review_author_state_failed", "RESULT: failed recording PR authors")
-        self.floor_review_tier()
-        if reviewer is None:
-            reviewer = self.review_vendor("pool")
-        self.values.update(round=round, step="review", reviewer=reviewer)
+    def reviewer_model(self, round, reviewer):
+        """(followup, expected model, same-vendor mode) of REVIEWER's run in ROUND."""
         followup = self.review_followup(round, reviewer)
-        tier = tiers.step(self.env, "review", self.issue, pr)
-        expected, same_vendor = vendors.review_model(self.state, pr, reviewer, tier, followup, self.fixed_by,
-                                                     config=self.env.config)
-        if not self.review_allowed(reviewer, expected):
-            return self.failed(ALREADY, "RESULT: failed reviewer model may be a PR author")
-        numstat = git(wt, "diff", "--numstat", "origin/main...HEAD") or ""
-        lines = sum(int(f) for row in numstat.splitlines() for f in row.split()[:2] if f.isdecimal())
-        skill = self.skill_step(reviewer, lines)
-        context = Path(self.ctx, f"pr-{pr}-review-{round}-{time.strftime('%Y%m%d-%H%M%S')}.md")
-        data, early = self.read_review_inputs(round, head)
-        if early:
-            return early
-        self.save_binding(reviewed_head=head, base_branch=data["baseRefName"], reviewed_issue=data["linked_issue"] or "none",
-                          verdict_round=str(round), verdict_digest="", screenshot_digest="", feedback_waiting="",
-                          post_waiting="", post_outcome="", findings_by="", findings_model="")
-        text = review_context(self.env, pr, data["linked_issue"], data=data)
+        expected, same_vendor = vendors.review_model(
+            self.state, self.pr, reviewer, tiers.step(self.env, "review", self.issue, self.pr), followup,
+            self.fixed_by, config=self.env.config)
+        return followup, expected, same_vendor
+
+    def review_context_text(self, data):
+        """The review's context file text: the issue, the PR and the open ADR tracking issues;
+        None when those issues cannot be listed."""
+        text = review_context(self.env, self.pr, data["linked_issue"], data=data)
         scanned = [data["body"]]
         if re.fullmatch(r"\d+", str(data["linked_issue"] or "")):
             shown = pr_helpers.gh("issue", "view", str(data["linked_issue"]), "-R", self.repo, "--json", "body")
@@ -1174,18 +1190,16 @@ class Review:
             except (ValueError, TypeError, KeyError):
                 scanned.append(None)
         tracking, _ = (None, False) if None in scanned else adr_tracking_issues(self.env, scanned, data["linked_issue"])
-        if tracking is None:
-            return self.failed("review_adr_tracking_failed", "RESULT: failed listing open issues for ADR tracking")
-        text += tracking
-        try:
-            pr_helpers.preflight(pr)
-        except pr_helpers.PartialTask as error:
-            # A task PR must deliver its whole issue in one PR (ADR 0043): no review, no fix.
-            self.handoff("dev_too_large", f"PR #{pr} is a partial task PR", f"{error}. {self.url}")
-            return self.failed(ALREADY, "RESULT: failed partial task PR handed to the owner")
-        except ValueError as error:
-            text += (f"\n<runner-preflight>\n{error}\nReport this as one Must fix item of class `other`; description-only changes use the "
-                     "runner artifact.\n</runner-preflight>\n")
+        return None if tracking is None else text + tracking
+
+    def dispatch_reviewer(self, round, note, reviewer, head, data, text, followup, expected, same_vendor):
+        """Write the context file and run REVIEWER on it; returns (the run, its review file or None).
+        Deferred when the reviewer cannot run now."""
+        pr, wt = self.pr, self.wt
+        numstat = git(wt, "diff", "--numstat", "origin/main...HEAD") or ""
+        lines = sum(int(f) for row in numstat.splitlines() for f in row.split()[:2] if f.isdecimal())
+        skill = self.skill_step(reviewer, lines)
+        context = Path(self.ctx, f"pr-{pr}-review-{round}-{time.strftime('%Y%m%d-%H%M%S')}.md")
         context.write_text(text)
         adapter = agents.ADAPTERS[reviewer]
         review_file = None if adapter.REVIEW_DELIVERY == "reply" else scratch.path(self.env.dirs, "review", pr, round)
@@ -1205,6 +1219,87 @@ class Review:
             out = self.agent(reviewer, "review", self.render(adapter.REVIEW_TEMPLATE, SKILL_STEP=skill, **fields),
                              f"pr-{pr}-review-{round}", str(self.self_dir / "review-settings.json"),
                              str(review_file), runtime)
+        return out, review_file
+
+    # --- upkeep: one reviewer round on a conflict merge commit of a handed-off PR (#876) ---
+    def upkeep(self, pre_head, merge_head):
+        """Review MERGE_HEAD once. No comment, checkpoint, label, fix round or handoff; the caller
+        (the handoff upkeep step) records the result. Deferred when the reviewer cannot run now."""
+        def failed(reason, transient=False, vendor=None, model=None):
+            return UpkeepReviewFailed(reason, transient, vendor, model)
+
+        head = git(self.wt, "rev-parse", "HEAD") or ""
+        if head != merge_head:
+            raise failed(f"worktree head {head or 'unknown'} is not the merge commit {merge_head}")
+        data, transient = self.read_pr("title")
+        if data is None:
+            raise failed("could not read the PR", transient)
+        if data["state"] != "OPEN" or data["headRefOid"] != merge_head:
+            raise failed(f"PR head is not the merge commit {merge_head}")
+        history, transient = read_feedback_history(self.repo, self.pr, pr_helpers.gh)
+        if history is None:
+            raise failed("could not read the PR history", transient)
+        data = {**data, **history}
+        self.issue = data["linked_issue"] or ""
+        self.hooks.round = 1
+        self.floor_review_tier()
+        try:
+            reviewer = self.review_vendor("pool")
+        except Exhausted as error:
+            raise failed(f"no reviewer available: {error.reason}") from error
+        followup, expected, same_vendor = self.reviewer_model(1, reviewer)
+        text = self.review_context_text(data)
+        if text is None:
+            raise failed("could not list open issues for ADR tracking")
+        try:
+            out, review_file = self.dispatch_reviewer(1, self.conflict_note(1, pre_head, merge_head), reviewer,
+                                                      merge_head, data, text, followup, expected, same_vendor)
+        except RestoreFailed as failure:
+            raise failed(f"restore failed: {failure}", vendor=reviewer, model=expected) from failure
+        model = out["model"] or expected
+        if not out["outcome"].startswith(REVIEWED):
+            raise failed(out["outcome"] or "the reviewer run failed", vendor=reviewer, model=model)
+        body = reviewer_body(out, review_file)
+        if body is None or not body.strip():
+            raise failed("the reviewer left no review artifact", vendor=reviewer, model=model)
+        return UpkeepReview("pass" if out["outcome"].startswith("REVIEW: pass") else "changes", body, reviewer, model)
+
+    def run_review(self, round, note, reviewer=None):
+        """One reviewer run; returns OUTCOME. Use the loop's selected reviewer when supplied.
+        The code-review skill (two sub-agents) only pays off on a big diff.
+        Deferred when the reviewer cannot run now."""
+        pr, wt = self.pr, self.wt
+        self.hooks.round = round
+        head = git(wt, "rev-parse", "HEAD") or ""
+        if not self.seed():
+            return self.failed("review_author_state_failed", "RESULT: failed recording PR authors")
+        self.floor_review_tier()
+        if reviewer is None:
+            reviewer = self.review_vendor("pool")
+        self.values.update(round=round, step="review", reviewer=reviewer)
+        followup, expected, same_vendor = self.reviewer_model(round, reviewer)
+        if not self.review_allowed(reviewer, expected):
+            return self.failed(ALREADY, "RESULT: failed reviewer model may be a PR author")
+        data, early = self.read_review_inputs(round, head)
+        if early:
+            return early
+        self.save_binding(reviewed_head=head, base_branch=data["baseRefName"], reviewed_issue=data["linked_issue"] or "none",
+                          verdict_round=str(round), verdict_digest="", screenshot_digest="", feedback_waiting="",
+                          post_waiting="", post_outcome="", findings_by="", findings_model="")
+        text = self.review_context_text(data)
+        if text is None:
+            return self.failed("review_adr_tracking_failed", "RESULT: failed listing open issues for ADR tracking")
+        try:
+            pr_helpers.preflight(pr)
+        except pr_helpers.PartialTask as error:
+            # A task PR must deliver its whole issue in one PR (ADR 0043): no review, no fix.
+            self.handoff("dev_too_large", f"PR #{pr} is a partial task PR", f"{error}. {self.url}")
+            return self.failed(ALREADY, "RESULT: failed partial task PR handed to the owner")
+        except ValueError as error:
+            text += (f"\n<runner-preflight>\n{error}\nReport this as one Must fix item of class `other`; description-only changes use the "
+                     "runner artifact.\n</runner-preflight>\n")
+        out, review_file = self.dispatch_reviewer(round, note, reviewer, head, data, text,
+                                                  followup, expected, same_vendor)
         outcome, model = out["outcome"], out["model"] or ""
         if not self.review_allowed(reviewer, model):
             return self.failed(ALREADY, "RESULT: failed actual reviewer model may be a PR author")
@@ -1214,12 +1309,8 @@ class Review:
         if vendors.same_vendor_review(reviewer) and reviewer in vendors.review_excluded(self.state, pr, self.fixed_by):
             mode = vendors.same_vendor_review_mode(self.state, pr, reviewer, model)
             review_note = f"Review mode: {mode} ({reviewer}/{model or 'unknown'}).\n\n"
-        if review_file is None:
-            reply = defang_markers(out["reply"] or "")
-            body = "\n".join(line for line in reply.split("\n") if not MARKER_LINE.match(line)).rstrip("\n")[:REPLY_CAP]
-        elif review_file.is_file() and review_file.stat().st_size:
-            body = defang_markers(review_file.read_text()).rstrip("\n")
-        else:
+        body = reviewer_body(out, review_file)
+        if body is None:
             return self.failed("review_run_failed", "RESULT: failed no review artifact")
         posted_body = f"<!-- baton-review round={round} by={reviewer}{model_suffix(model)} -->\n{review_note}{body}"
         self.save_binding(findings_by=reviewer, findings_model=model or expected)
