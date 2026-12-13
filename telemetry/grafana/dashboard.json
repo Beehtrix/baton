@@ -298,8 +298,8 @@
     {
       "id": 140,
       "type": "stat",
-      "title": "For",
-      "description": "How long the Baton state has lasted: since baton-serve started (UP; every deploy restarts it), since maintenance mode began (MAINTENANCE; to the minute), or since baton-serve stopped (DOWN).",
+      "title": "For · Idle",
+      "description": "For: how long the Baton state has lasted: since baton-serve started (UP; every deploy restarts it), since maintenance mode began (MAINTENANCE; to the minute), or since baton-serve stopped (DOWN). Idle: how long no tick has been running, counted from the end of the last one; 0 while any tick runs. It grows when nothing can run: work waits on the owner, the queue is empty, or quota ran out. Looks back 7 days; longer idle shows as 1 week.",
       "gridPos": {
         "x": 4,
         "y": 1,
@@ -318,7 +318,19 @@
             "uid": "${prometheus}"
           },
           "expr": "(time() - max(baton_maintenance_since_seconds{hostname=\"$host\"})) and on() (max(baton_maintenance_active{hostname=\"$host\"}) == 1) or on() (time() - max(baton_serve_active_since_seconds{hostname=\"$host\"})) and on() (max(baton_serve_active{hostname=\"$host\"}) == 1) or on() (time() - max(baton_serve_inactive_since_seconds{hostname=\"$host\"})) and on() (max(baton_serve_active{hostname=\"$host\"}) == 0)",
-          "legendFormat": "",
+          "legendFormat": "For",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "(max(baton_serve_running_children{hostname=\"$host\"}) > 0) * 0 or on() ((time() - max(max_over_time(timestamp(baton_serve_running_children{hostname=\"$host\"} > 0)[7d:1m]))) or on() vector(604800))",
+          "legendFormat": "Idle",
           "instant": true,
           "range": false,
           "editorMode": "code"
@@ -332,8 +344,8 @@
           ],
           "fields": ""
         },
-        "orientation": "auto",
-        "textMode": "value",
+        "orientation": "vertical",
+        "textMode": "value_and_name",
         "colorMode": "value",
         "graphMode": "none",
         "justifyMode": "center"
@@ -357,7 +369,46 @@
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 1800
+                    },
+                    {
+                      "color": "red",
+                      "value": 7200
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       }
     },
     {
