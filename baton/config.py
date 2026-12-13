@@ -309,6 +309,12 @@ class Advisor:
     max_extra_rounds: int = 1   # extra rounds the advisor may grant at one round limit; 0 never asks
     backend_order: tuple[str, ...] = ADVISOR_BACKENDS   # tried in order; "claude" is the owner's grant
     claude: ModelRoute = ModelRoute("opus", "medium")   # resolved from [advisor] claude (`_advisor_claude`)
+    # Opt-in capabilities added under ADR 0032 Decision 6; each defaults off and is capped by
+    # advisor.mode and [[repos]] advisor = false.
+    allow_extra_round_any_point: bool = False
+    allow_retry_other_vendor: bool = False
+    allow_adopt_recommendation: bool = False
+    allow_merge_and_queue: bool = False
 
 
 @dataclass(frozen=True)

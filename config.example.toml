@@ -529,3 +529,19 @@ snapshot_chars = 24000
 # Extra rounds the advisor may grant, one at a time, at a PR's review limit or an issue's spec
 # limit (ADR 0014). An integer of at least 0; 0 never asks the advisor at a round limit.
 max_extra_rounds = 1
+# Per-capability opt-in settings for new ADR 0032 advisor authority. Each defaults to false.
+# Prerequisite: turn a setting on only after the daily advisor digest is running, one at a time.
+# Global advisor.mode ("off"/"observe"/"live") and [[repos]] advisor = false still cap every
+# setting; existing live paths (changes extra_round at review_limit, spec_limit extra_round,
+# retry_step_other_vendor, grounded answer_spec_questions, adopt_review_points) stay as they are
+# when these are off or omitted.
+# - allow_extra_round_any_point: permits extra_round at review_limit for new ADR 0032 eligibility
+#   (such as design-only findings that otherwise exit before the advisor call).
+# - allow_retry_other_vendor: permits retry_other_vendor as ADR 0032 defines it.
+# - allow_adopt_recommendation: permits choosing an option for an eligible open spec point,
+#   design finding, or fixer question (subject to ADR 0032 Decisions 3 and 4).
+# - allow_merge_and_queue: permits merge_and_queue (ADR 0032).
+allow_extra_round_any_point = false
+allow_retry_other_vendor = false
+allow_adopt_recommendation = false
+allow_merge_and_queue = false

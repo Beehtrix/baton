@@ -389,6 +389,20 @@ providers. Decisions go to `<state>/advisor/decisions.jsonl`; once a day a "Advi
 notification lists them with how the extra rounds ended (merged or accepted). `DEEPSEEK_API_KEY` comes from the
 environment or `[advisor] env_file` (mode 0600) and is never passed to agents.
 
+New advisor capabilities under [ADR 0032](docs/adr/0032-the-advisor-decides-at-every-stop-and-only-one-way-doors-wait.md)
+each have an opt-in boolean under `[advisor]`, all `false` by default. Turn a setting on only after
+the daily advisor digest is running, one at a time. Global `advisor.mode` (`off`/`observe`/`live`)
+and `[[repos]] advisor = false` still cap every setting; when omitted or `false`, existing live
+paths (`extra_round` on `changes` at `review_limit` and at `spec_limit`, `retry_step_other_vendor`,
+grounded `answer_spec_questions`, and `adopt_review_points`) are unchanged:
+
+- `allow_extra_round_any_point` (default `false`): permits `extra_round` at `review_limit` for new
+  ADR 0032 eligibility (such as design-only findings that otherwise exit before the advisor call).
+- `allow_retry_other_vendor` (default `false`): permits `retry_other_vendor` as ADR 0032 defines it.
+- `allow_adopt_recommendation` (default `false`): permits choosing an option for an eligible open
+  spec point, design finding, or fixer question (subject to ADR 0032 Decisions 3 and 4).
+- `allow_merge_and_queue` (default `false`): permits `merge_and_queue`.
+
 When the runner picks up an issue, and again once its spec is accepted, the advisor also records a
 task profile ([ADR 0009](docs/adr/0009-task-profile-selects-route-tier.md): size, kind, risk and a
 tier per route) and comments it on the issue. This is observation only in either enabled mode: every

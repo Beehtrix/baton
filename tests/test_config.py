@@ -490,3 +490,36 @@ def test_validate_rejects_a_bad_max_extra_rounds(tmp_path, value):
         result = subprocess.run([sys.executable, '-m', 'baton.config', '--config', str(source)],
                                 cwd=ROOT, capture_output=True, text=True)
         assert result.returncode == 2 and f"{key}: expected a non-negative integer" in result.stderr
+
+
+ADVISOR_CAPABILITIES = (
+    "allow_extra_round_any_point",
+    "allow_retry_other_vendor",
+    "allow_adopt_recommendation",
+    "allow_merge_and_queue",
+)
+
+
+def test_advisor_capability_settings_default_off_and_accept_booleans(tmp_path):
+    without = write(tmp_path, TEXT.split('\n[advisor]\n', 1)[0] + '\n')
+    for path in (without, advisor_with(tmp_path, '')):
+        adv = config.load(path, home=tmp_path).advisor
+        assert all(getattr(adv, key) is False for key in ADVISOR_CAPABILITIES)
+    enabled = config.load(advisor_with(tmp_path, '\n'.join(f'{k} = true' for k in ADVISOR_CAPABILITIES)),
+                          home=tmp_path).advisor
+    assert all(getattr(enabled, key) is True for key in ADVISOR_CAPABILITIES)
+    disabled = config.load(advisor_with(tmp_path, '\n'.join(f'{k} = false' for k in ADVISOR_CAPABILITIES)),
+                           home=tmp_path).advisor
+    assert all(getattr(disabled, key) is False for key in ADVISOR_CAPABILITIES)
+
+
+@pytest.mark.parametrize("key", ADVISOR_CAPABILITIES)
+@pytest.mark.parametrize("bad", ['"true"', '1', '0'])
+def test_advisor_capability_settings_reject_non_booleans(tmp_path, key, bad):
+    with pytest.raises(config.ConfigError, match=rf"advisor\.{key}: expected bool"):
+        config.load(advisor_with(tmp_path, f'{key} = {bad}'), home=tmp_path)
+
+
+def test_unknown_advisor_key_is_rejected_naming_the_key(tmp_path):
+    with pytest.raises(config.ConfigError, match=r"advisor: unknown fields: allow_unknown_capability"):
+        config.load(advisor_with(tmp_path, 'allow_unknown_capability = true'), home=tmp_path)
