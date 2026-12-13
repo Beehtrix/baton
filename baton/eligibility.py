@@ -54,6 +54,7 @@ class RepoListing:
     rank: int = NEVER    # the best rank of the items
     waiting: str = ""    # the issue behind that rank
     items: list[InFlight] = field(default_factory=list)
+    reason: str = ""     # for runner.log, set when list_repository itself failed: ` (exception TypeName)`
 
 
 def open_blockers(item):
@@ -594,8 +595,8 @@ def list_repository(gh_json, repo, state: Path, *, owner, cap, cache=None, log=N
     try:
         result = eligible_candidates(gh_json, repo, state, owner=owner, cap=cap, cache=cache, log=log)
         items = None if result is None else in_flight_items(gh_json, repo, state, result[1])
-    except Exception:
-        return RepoListing(name=repo, failed=True)
+    except Exception as error:
+        return RepoListing(name=repo, failed=True, reason=f" (exception {type(error).__name__})")
     if items is None or any(item.rank is None for item in items):
         return RepoListing(name=repo, failed=True)
     best = min(items, key=lambda item: (item.rank, int(item.issue or 0)), default=None)
@@ -698,17 +699,25 @@ def _turns(due, listings, *, order, last_child, born, now, dropped, hour, weight
     return chosen
 
 
-def default_gh_json(*args, limit=CALL_LIMIT, until=None, quiet=False, **app):
+def default_gh_json(*args, limit=CALL_LIMIT, until=None, quiet=False, on_failure=None, **app):
     """GitHub JSON via baton.pr.gh; None on failure. The call and its retries end by UNTIL
-    (`time.time()`). APP carries pr.gh's `app` and `on_mint_failure` when the caller has them."""
+    (`time.time()`). APP carries pr.gh's `app` and `on_mint_failure` when the caller has them.
+    ON_FAILURE(reason) hears why a call failed: ` (gh: <stderr>)` or ` (unreadable response)`."""
     from . import pr as pr_helpers
     result = pr_helpers.gh(*args, limit=limit, until=until, quiet=quiet, **app)
     if result.returncode != 0:
+        if on_failure:
+            on_failure(pr_helpers.why(result) or f" (gh exited {result.returncode})")
         return None
     try:
         return json.loads(result.stdout) if result.stdout is not None else None
     except ValueError:
+        if on_failure:
+            on_failure(UNREADABLE)
         return None
+
+
+UNREADABLE = " (unreadable response)"
 
 
 def list_due(config, names, *, gh_json=None, clock=None, stop=None, cache=None, log=None,
@@ -720,14 +729,28 @@ def list_due(config, names, *, gh_json=None, clock=None, stop=None, cache=None, 
     cache = {} if cache is None else cache
     deadline = clock() + budget
     found = {}
+    gh_failed, fallback = [""], [UNREADABLE]   # for the repository being listed; reset for each one:
+    # the last non-zero gh result (it wins), else why the listing stopped or the body was unreadable
+
+    def note(reason):
+        if reason == UNREADABLE:
+            fallback[0] = reason
+        else:
+            gh_failed[0] = reason
+
+    def log_failed(name, reason):
+        if log:
+            log(f"{name}: listing failed{reason}")
+
     if gh_json is None:
         def gh_json(*args):   # one call and its retries get what is left of both bounds
             until = time.time() + min(call_limit, deadline - clock())
             return default_gh_json(*args, limit=call_limit, until=until, app=config.github_app,
-                                   on_mint_failure=on_mint_failure)
+                                   on_mint_failure=on_mint_failure, on_failure=note)
 
     def bounded(*args):
         if clock() >= deadline or stop and stop():
+            fallback[0] = " (pass budget reached)" if clock() >= deadline else " (stopped)"
             return None
         return gh_json(*args)
 
@@ -736,16 +759,18 @@ def list_due(config, names, *, gh_json=None, clock=None, stop=None, cache=None, 
         if stop and stop():
             break
         if clock() >= deadline:
-            found[name] = RepoListing(name=name, failed=True)
+            found[name] = RepoListing(name=name, failed=True, reason=" (pass budget reached)")
+            log_failed(name, found[name].reason)
             continue
+        gh_failed[0], fallback[0] = "", UNREADABLE
         from .config import repo_dirs
         repo = config.repo(name)
         state = repo_dirs(config.paths, repo).state
         listing = list_repository(bounded, name, state, owner=repo.owner, cap=cap, cache=cache, log=log,
                                   verify_limit=repo.needs_verify_limit)
         found[name] = listing
-        if listing.failed and log:
-            log(f'{name}: listing failed')
+        if listing.failed:
+            log_failed(name, listing.reason or gh_failed[0] or fallback[0])
     for name in names:
         found.setdefault(name, RepoListing(name=name, failed=True))
     return found
