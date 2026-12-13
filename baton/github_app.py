@@ -210,9 +210,15 @@ class AppTokens:
         sent = {**headers, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
                 "User-Agent": "baton", **({"Content-Type": "application/json"} if body else {})}
         state = {"status": None, "data": b"", "error": None, "sock": None}
+        cancelled = threading.Event()   # set by the caller at the deadline
 
         def exchange():
             try:
+                connection.connect()   # name resolution and TCP/TLS setup: nothing is sent yet
+                state["sock"] = connection.sock
+                if cancelled.is_set() or time.monotonic() >= deadline:
+                    connection.close()
+                    return
                 connection.request(method, url.path.rstrip("/") + path, body, sent)
                 state["sock"] = connection.sock   # getresponse() detaches it from the connection for a closing response
                 response = connection.getresponse()
@@ -228,9 +234,10 @@ class AppTokens:
             except Exception as error:   # reported to the caller as a typed error below
                 state["error"] = error
 
-        worker = threading.Thread(target=exchange, daemon=True)
+        worker = threading.Thread(target=exchange, daemon=True, name="github-app-call")
         worker.start()
         worker.join(max(deadline - time.monotonic(), 0))
+        cancelled.set()
         if worker.is_alive():
             self._cut(connection, state["sock"])
         connection.close()

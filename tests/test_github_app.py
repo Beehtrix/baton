@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from baton.github_app import AppTokens, GitHubAppError, check_key
+from test_serve import wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
 TEXT = (ROOT / 'config.example.toml').read_text()
@@ -68,6 +70,8 @@ class FakeGitHub:
         self.drip_until = 0
         self.body = None     # replaces the token success body when set
         self.count = 0
+        self.finished = []   # client addresses whose handler has finished
+        self.cut = threading.Event()   # a dripped response found its client gone
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), self.handler())
         self.url = f'http://127.0.0.1:{self.server.server_port}'
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -95,6 +99,25 @@ class FakeGitHub:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def start_chunked(self):
+                self.close_connection = True
+                status, payload = self.token_reply()
+                self.send_response(status)
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                return json.dumps(payload).encode()
+
+            def drip(self, piece):
+                while time.monotonic() < fake.drip_until:
+                    self.wfile.write(piece)
+                    self.wfile.flush()
+                    time.sleep(0.02)
+
+            def finish(self):
+                super().finish()
+                fake.finished.append(self.client_address)
+
             def token_reply(self):
                 expires = (datetime.now(timezone.utc) + fake.lifetime).strftime('%Y-%m-%dT%H:%M:%SZ')
                 fake.count += 1
@@ -118,10 +141,7 @@ class FakeGitHub:
                     self.send_header('Content-Length', '100000')
                     self.end_headers()
                     try:
-                        while time.monotonic() < fake.drip_until:
-                            self.wfile.write(b' ' * 10)
-                            self.wfile.flush()
-                            time.sleep(0.02)
+                        self.drip(b' ' * 10)
                     except OSError:
                         pass
                     return
@@ -129,22 +149,22 @@ class FakeGitHub:
                     while time.monotonic() < fake.drip_until:
                         time.sleep(0.02)
                     return self.reply(*self.token_reply())
-                if fake.mode == 'chunked':   # a closing chunked response, its framing arriving in slow pieces
-                    self.close_connection = True
-                    status, payload = self.token_reply()
-                    data = json.dumps(payload).encode()
-                    self.send_response(status)
-                    self.send_header('Transfer-Encoding', 'chunked')
-                    self.send_header('Connection', 'close')
-                    self.end_headers()
+                if fake.mode in ('chunked', 'chunk-line', 'chunk-trailer'):   # a closing chunked response, slow
+                    data = self.start_chunked()
                     try:
-                        while time.monotonic() < fake.drip_until:
-                            self.wfile.write(b'1\r\n \r\n')
-                            self.wfile.flush()
-                            time.sleep(0.02)
-                        self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n0\r\n\r\n')
+                        if fake.mode == 'chunked':
+                            self.drip(b'1\r\n \r\n')
+                            self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n0\r\n\r\n')
+                        elif fake.mode == 'chunk-line':   # one chunk-size line dripped digit by digit
+                            self.drip(b'0')
+                            self.wfile.write(b'1\r\n \r\n0\r\n\r\n')
+                        else:   # the last chunk, then one trailer line dripped byte by byte
+                            self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n0\r\n')
+                            self.wfile.write(b'X-Trailer: ')
+                            self.drip(b'a')
+                            self.wfile.write(b'\r\n\r\n')
                     except OSError:
-                        pass
+                        fake.cut.set()   # the client closed the connection before the drip ended
                     return
                 if fake.mode == 'cut':   # valid JSON arrives, then the connection closes one byte early
                     self.close_connection = True
@@ -372,6 +392,76 @@ def test_a_complete_valid_response_that_arrives_late_is_not_used_or_cached(githu
     with pytest.raises(GitHubAppError, match='deadline') as error:
         app.token(REPO, started + 1)
     assert time.monotonic() - started < 2.5 and app._tokens == {} and error.value.status in (None, 201)
+
+
+class Stall:
+    """Lets the first connection attempt through and holds the second one inside `target` until released."""
+
+    def __init__(self, monkeypatch, target):
+        self.reached, self.release = threading.Event(), threading.Event()
+        self.local = []   # the client address of each connection that was opened
+        self.calls, self.lock = 0, threading.Lock()
+        real, real_create = getattr(socket, target), socket.create_connection
+
+        def gated(*args, **kwargs):
+            with self.lock:
+                self.calls += 1
+                second = self.calls == 2
+            if second:
+                self.worker = threading.current_thread()
+                self.reached.set()
+                assert self.release.wait(10)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(socket, target, gated)
+        create = socket.create_connection
+        self.restore = lambda: (monkeypatch.setattr(socket, target, real),
+                                monkeypatch.setattr(socket, 'create_connection', real_create))
+
+        def recording(*args, **kwargs):
+            opened = create(*args, **kwargs)
+            self.local.append(opened.getsockname())
+            return opened
+
+        monkeypatch.setattr(socket, 'create_connection', recording)
+
+
+@pytest.mark.parametrize('target', ['getaddrinfo', 'create_connection'])
+def test_a_mint_post_delayed_past_the_deadline_in_resolution_or_connecting_is_never_sent(github, tokens, monkeypatch,
+                                                                                         target):
+    app = tokens()
+    stall = Stall(monkeypatch, target)
+    started = time.monotonic()
+    with pytest.raises(GitHubAppError, match='deadline'):
+        app.token(REPO, started + 2)
+    assert time.monotonic() - started < 3.5
+    assert stall.reached.wait(5)   # the POST's attempt, not the lookup's, is the one held
+    stall.restore()   # the socket patches are gone before the retry
+    stall.release.set()
+    stall.worker.join(5)
+    assert not stall.worker.is_alive()   # the very worker held in the stall has exited
+    if len(stall.local) > 1:   # the delayed attempt opened a socket: wait until the endpoint has handled it
+        wait_for(lambda: stall.local[1] in github.finished, 5)
+    assert github.requests == [('GET', '/repos/acme/app/installation', None)]
+    assert app._tokens == {}
+    assert app.token(REPO, soon()) == 'ghs_secret1'
+    assert len(posts(github)) == 1
+
+
+@pytest.mark.parametrize('mode', ['chunk-line', 'chunk-trailer'])
+def test_one_read_blocked_in_chunk_framing_at_the_deadline_is_cut(github, tokens, mode):
+    app = tokens()
+    github.mode = mode
+    github.drip_until = time.monotonic() + 5
+    started = time.monotonic()
+    with pytest.raises(GitHubAppError, match='deadline') as error:
+        app.token(REPO, started + 1)
+    assert 0.9 < time.monotonic() - started < 2 and error.value.status == 201
+    assert github.cut.wait(3) and time.monotonic() < github.drip_until   # the endpoint saw the cut mid-drip
+    assert app._tokens == {}
+    github.mode = 'ok'
+    assert app.token(REPO, soon()).startswith('ghs_secret')
+    assert len(posts(github)) == 2
 
 
 def test_name_resolution_that_outlasts_the_deadline_is_cut_off(keys, tmp_path, monkeypatch):
