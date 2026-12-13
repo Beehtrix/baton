@@ -311,14 +311,16 @@ def file_bug(pr, src, bug, clean, *, author=("", "")):
     return url.rsplit("/", 1)[-1]
 
 
-def file_pr_bugs(pr, issue):
-    """File or reuse open issues for `[bug]` entries in PR's `## Follow-ups`, record each
-    `key<TAB>number`, post any unposted numbers on the PR, and return `{key: number}`."""
+def file_pr_bugs(pr, issue, submitted=None):
+    """File or reuse open issues for `[bug]` entries in PR's `## Follow-ups` (or in SUBMITTED, `- [bug] ...`
+    lines, when the caller has them before they reach the body), record each `key<TAB>number`, post any
+    unposted numbers on the PR, and return `{key: number}`."""
     done = filed_bugs_path(pr)
     numbered, bare = read_filed_bugs(pr)
     src = f"PR #{pr}" + (f" (issue #{issue})" if issue else "")
     author = _pr_author(pr)
-    items = [(kind, text) for kind, text in md.items(md.section("Follow-ups", pr_body(pr) or "")) if kind == "bug"]
+    listed = md.section("Follow-ups", pr_body(pr) or "") if submitted is None else "\n".join(submitted) + "\n"
+    items = [(kind, text) for kind, text in md.items(listed) if kind == "bug"]
     if not items:
         return dict(numbered)
 
@@ -398,6 +400,37 @@ def file_pr_bugs(pr, issue):
                         "PR refers to the bug (for example in a `test.fixme`):\n" + "\n".join(lines)).returncode != 0:
             log(f"PR #{pr}: posting the filed bug numbers failed")
     return dict(numbered)
+
+
+NO_CONFIRMED_ISSUE = "no confirmed issue number"
+
+
+def file_confirmed_bugs(pr, issue, entries):
+    """`[(title, number or None)]` for each `[bug]` entry of ENTRIES (one per key), filed through
+    `file_pr_bugs`; None where the key has no returned number (a failed lookup, search or filing)."""
+    parsed = [_parse_bug(text) for kind, text in md.items("\n".join(entries) + "\n") if kind == "bug"]
+    if not parsed:
+        return []
+    try:
+        numbered = file_pr_bugs(pr, issue, entries)
+    except Exception as error:   # a partial success was recorded before the failure; read it back
+        log(f"PR #{pr}: filing the base failures failed: {error}")
+        numbered = read_filed_bugs(pr)[0]
+    seen, out = set(), []
+    for bug, key, _, _ in parsed:
+        if key not in seen:
+            seen.add(key)
+            out.append((bug, numbered.get(key)))
+    return out
+
+
+def base_issue_note(filed=()):
+    """The handoff sentence about the issues of the base failures: the number of each FILED `(title, number)`
+    and each one without a number (or none at all) stated as having no confirmed issue number."""
+    lines = [f"- {title}: " + (f"#{number}" if number else NO_CONFIRMED_ISSUE) for title, number in filed]
+    if not lines:
+        return f"No base-failure issue was filed: {NO_CONFIRMED_ISSUE}."
+    return "Base-failure issues:\n" + "\n".join(lines)
 
 
 def follow_ups(pr, issue):

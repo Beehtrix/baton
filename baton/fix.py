@@ -678,6 +678,9 @@ class Runner:
         if self.verify_outcome["disposition"] != "main_broken":
             return None
         from . import advisor
+        filed = after_merge.file_confirmed_bugs(
+            pr, self.env.runtime.issue, self.follow_up_entries(f"https://github.com/{self.repo}/pull/{pr}"))
+        failure = f"{failure}\n\n{after_merge.base_issue_note(filed)}" # the stop returns before the PR body carries the `[bug]` lines
         return self.handoff(pr, "main_broken", f"{who}PR #{pr}: main fails the same checks", failure,
                             snapshot=f"Decision point: main_broken. Repository {self.repo}, PR #{pr}.\n{failure}",
                             observed_actions=(advisor.HANDOFF,),

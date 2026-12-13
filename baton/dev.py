@@ -1068,18 +1068,23 @@ def run(tick, issue):
         reason = "dev_verify_failed"
         title = f"#{issue}: local CI verification failed"
         max_repairs = int(env.config.scheduling.max_verify_fixes or 2)
-        def explain(used):
+        def explain(used, note=""):
+            # The base-issue sentence stays whole: the failure text yields the room it needs.
+            suffix = f"\n\n{note}" if note else ""
+            shown = f"{failure[:max(0, REPLY_CAP - len(suffix))]}{suffix}"
             posted = pr_helpers.gh(
                 "issue", "comment", issue, "-R", repo, "--body",
                 f"<!-- baton-note by={dev_vendor} -->\nLocal CI verification failed before push after {used} of "
-                f"{max_repairs} fix rounds. Nothing was pushed.\n\n{failure[:REPLY_CAP]}")
+                f"{max_repairs} fix rounds. Nothing was pushed.\n\n{shown}")
             if posted.returncode != 0:
                 tick.log(f"#{issue}: could not post the verification failure note{pr_helpers.why(posted)}")
 
         def stop_for_broken_main():
-            return stop(tick, issue, "main_broken", f"#{issue}: main fails the same checks", failure,
-                        snapshot=f"Decision point: main_broken. Repository {repo}, issue #{issue}.\n{failure}",
-                        observed_actions=(advisor.HANDOFF,), before_labels=lambda: explain(rounds))
+            note = after_merge.base_issue_note()   # no PR yet, so nothing is filed
+            noted = f"{failure}\n\n{note}"
+            return stop(tick, issue, "main_broken", f"#{issue}: main fails the same checks", noted,
+                        snapshot=f"Decision point: main_broken. Repository {repo}, issue #{issue}.\n{noted}",
+                        observed_actions=(advisor.HANDOFF,), before_labels=lambda: explain(rounds, note))
 
         if verifier.verify_outcome["disposition"] == "main_broken":   # no retry or repair grant can fix main
             return stop_for_broken_main()
