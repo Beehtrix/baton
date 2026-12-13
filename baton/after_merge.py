@@ -34,6 +34,8 @@ FILED_BUGS_MARKER = "<!-- baton-filed-bugs -->"
 LINEAR_ERROR_MAX = 500
 # A fix round writes the filed number at the start of the bug (`#650 — fixed by #656. ...`).
 NAMED_ISSUE = re.compile(r"#[0-9]+\b")
+BASE_FAILURE_KEY = re.compile(r"^\[([0-9a-f]{8})\]", re.I)
+POSTED_BUG_NUMBER = re.compile(r"^- #([0-9]+)\b", re.M)
 
 
 def repo():
@@ -128,9 +130,85 @@ def filed_bugs_path(pr):
     return Path(str(session.resolve().dirs.state), f"filed-bugs-pr-{pr}")
 
 
+def bug_dedup_key(title):
+    """Shared dedup key for a `[bug]` title: the 8-hex base-failure test key when TITLE
+    starts with `[<8 hex>]`, otherwise `md.bug_key(title)`."""
+    if match := BASE_FAILURE_KEY.match(title.lstrip()):
+        return match.group(1).lower()
+    return md.bug_key(title)
+
+
+def read_filed_bugs(pr):
+    """Read `filed-bugs-pr-PR` as `(numbered, bare)`: NUMBERED maps `key -> issue number`
+    for `key\\tnumber` lines and BARE holds legacy tab-less key lines."""
+    numbered, bare = {}, set()
+    try:
+        lines = filed_bugs_path(pr).read_text().splitlines()
+    except OSError:
+        return numbered, bare
+    for line in lines:
+        if not line:
+            continue
+        if "\t" in line:
+            key, number = line.rsplit("\t", 1)
+            if key and number:
+                numbered[key] = number
+        else:
+            bare.add(line)
+    return numbered, bare
+
+
+def _parse_open_issues(listed):
+    """Decoded list of open-issue rows from a `gh issue list` result, or None on failure."""
+    if listed.returncode != 0:
+        return None
+    try:
+        rows = json.loads(listed.stdout or "[]")
+    except ValueError:
+        return None
+    return rows if isinstance(rows, list) else None
+
+
+def _list_open_issues():
+    """First 200 open issues (`number,title`), or None when gh fails."""
+    return _parse_open_issues(
+        gh("issue", "list", "-R", repo(), "--state", "open", "--limit", "200", "--json", "number,title"))
+
+
+def _open_keys_from(rows):
+    """Whole-title `md.bug_key` and shared `bug_dedup_key` for every open issue in ROWS."""
+    keys = set()
+    for row in rows:
+        title = row.get("title") or ""
+        if title:
+            keys.add(md.bug_key(title))
+            keys.add(bug_dedup_key(title))
+    return keys
+
+
 def open_bug_keys():
-    listed = gh("issue", "list", "-R", repo(), "--state", "open", "--limit", "200", "--json", "title")
-    return {md.bug_key(t["title"]) for t in json.loads(listed.stdout or "[]")} if listed.returncode == 0 else set()
+    rows = _list_open_issues()
+    return _open_keys_from(rows) if rows is not None else set()
+
+
+def _match_open_issue(rows, key, title_key):
+    """First open issue in ROWS matching shared KEY or whole-title TITLE_KEY, else None."""
+    for row in rows:
+        title = row.get("title") or ""
+        if title and (bug_dedup_key(title) == key or md.bug_key(title) == title_key):
+            return row
+    return None
+
+
+def _search_open_issue(key, title_key):
+    """Search open issues on GitHub for KEY (beyond the first 200 titles).
+    Returns `(ok, matched_row)` where OK is False on lookup failure."""
+    rows = _parse_open_issues(
+        gh("issue", "list", "-R", repo(), "--state", "open", "--search", f"{key} in:title",
+           "--limit", "100", "--json", "number,title"))
+    if rows is None:
+        return False, None
+    return True, _match_open_issue(rows, key, title_key)
 
 
 def _pr_author(pr):
@@ -173,25 +251,44 @@ def _combined_author(authors):
     return vendor, (next(iter(models)) if len(models) == 1 and all(m == next(iter(models)) for _, m in authors) else "unknown")
 
 
-def _new_bug(pr, text, seen):
-    """(title, dedup key) of the side bug in TEXT, recording the key in SEEN; (title, None) when it
-    is already filed or the PR names it by number. The title is the defanged, capped one file_bug
-    files, and CLEAN is the defanged body text."""
+def _parse_bug(text):
+    """`(title, shared_key, title_key, clean)` for a `[bug]` item. TITLE is the defanged,
+    capped issue title and CLEAN is the defanged body text."""
     clean = defang_markers(text).rstrip("\n")
     bug = clean.split("\n", 1)[0].split(" — ", 1)[0]
     if len(bug) > 120:   # a cap must not merge distinct bugs sharing a prefix: keep a hash of the whole title
         tag = f" [{hashlib.sha1(md.bug_key(bug).encode()).hexdigest()[:8]}]"
         bug = bug[:120 - len(tag)].rstrip() + tag
-    key = md.bug_key(bug)
-    if key in seen or NAMED_ISSUE.match(text):
-        log(f"PR #{pr}: side bug already filed: {bug}")
-        return bug, None, clean
-    seen.add(key)
-    return bug, key, clean
+    return bug, bug_dedup_key(bug), md.bug_key(bug), clean
+
+
+def _should_not_create(text, bug, *, recorded, bare, open_keys=()):
+    """Shared do-not-create rule for `file_pr_bugs` and `follow_ups`."""
+    if NAMED_ISSUE.match(text):
+        return True
+    key, title_key = bug_dedup_key(bug), md.bug_key(bug)
+    return key in recorded or key in bare or title_key in bare or key in open_keys or title_key in open_keys
+
+
+def _posted_bug_numbers(pr):
+    """Issue numbers already named in an owner `FILED_BUGS_MARKER` comment on PR, or None
+    when comments cannot be read."""
+    data = view(pr, "comments")
+    if data is None:
+        return None
+    owner = session.resolve().owner
+    found = set()
+    for comment in data.get("comments", []):
+        if comment.get("author", {}).get("login") != owner:
+            continue
+        body = comment.get("body", "")
+        if body.startswith(FILED_BUGS_MARKER):
+            found.update(POSTED_BUG_NUMBER.findall(body))
+    return found
 
 
 def file_bug(pr, src, bug, clean, *, author=("", "")):
-    """The new issue's number, or None when gh failed. BUG and CLEAN come from _new_bug."""
+    """The new issue's number, or None when gh failed. BUG and CLEAN come from _parse_bug."""
     labels = ("needs-triage",)
     body = f"{clean}\n\nFound while working on {src}, outside its scope."
     if author[0]:
@@ -212,30 +309,92 @@ def file_bug(pr, src, bug, clean, *, author=("", "")):
 
 
 def file_pr_bugs(pr, issue):
-    """When a PR opens, file the bugs its description lists and post their numbers: an agent
-    has no GitHub access, so a reference the PR needs (a `test.fixme` that names its bug) can
-    only be written once the runner has filed it. Runs once per PR."""
+    """File or reuse open issues for `[bug]` entries in PR's `## Follow-ups`, record each
+    `key<TAB>number`, post any unposted numbers on the PR, and return `{key: number}`."""
     done = filed_bugs_path(pr)
-    if done.exists():
-        return
-    done.touch()   # before filing: a half-filed PR is logged, never filed twice
+    numbered, bare = read_filed_bugs(pr)
     src = f"PR #{pr}" + (f" (issue #{issue})" if issue else "")
     author = _pr_author(pr)
-    seen, filed = open_bug_keys(), []
-    for kind, text in md.items(md.section("Follow-ups", pr_body(pr) or "")):
-        if kind != "bug":
+    items = [(kind, text) for kind, text in md.items(md.section("Follow-ups", pr_body(pr) or "")) if kind == "bug"]
+    if not items:
+        return dict(numbered)
+
+    open_rows, open_loaded, open_keys = None, False, set()
+    failed_keys, entries, seen_entries = set(), [], set()
+
+    for _, text in items:
+        bug, key, title_key, clean = _parse_bug(text)
+        if NAMED_ISSUE.match(text):
+            log(f"PR #{pr}: side bug already filed: {bug}")
             continue
-        bug, key, clean = _new_bug(pr, text, seen)
-        if key is None:
+        if key in numbered:
+            if key not in seen_entries:
+                entries.append((numbered[key], bug, "", False))
+                seen_entries.add(key)
             continue
-        if number := file_bug(pr, src, bug, clean, author=author):
+        if key in bare or title_key in bare:
+            log(f"PR #{pr}: side bug already filed: {bug}")
+            continue
+        if key in failed_keys:
+            continue
+
+        if not open_loaded:
+            open_rows = _list_open_issues()
+            open_loaded = True
+            if open_rows is not None:
+                open_keys = _open_keys_from(open_rows)
+        if open_rows is None:
+            log(f"PR #{pr}: open-issue lookup failed, skipping side bug: {bug}")
+            failed_keys.add(key)
+            continue
+
+        matched = _match_open_issue(open_rows, key, title_key)
+        if matched is None:
+            ok, matched = _search_open_issue(key, title_key)
+            if not ok:
+                log(f"PR #{pr}: open-issue search failed, skipping side bug: {bug}")
+                failed_keys.add(key)
+                continue
+
+        number, suffix = None, ""
+        if matched is not None:
+            if matched.get("number") is not None:
+                number, suffix = str(matched["number"]), " (reused)"
+            else:
+                log(f"PR #{pr}: side bug already filed: {bug}")
+                continue
+        elif not _should_not_create(text, bug, recorded=numbered, bare=bare, open_keys=open_keys):
+            number = file_bug(pr, src, bug, clean, author=author)
+        else:
+            log(f"PR #{pr}: side bug already filed: {bug}")
+            continue
+
+        if number is not None:
+            done.parent.mkdir(parents=True, exist_ok=True)
             with open(done, "a") as file:
-                file.write(key + "\n")
-            filed.append(f"- #{number} {bug}")
-    if filed and gh("pr", "comment", str(pr), "-R", repo(), "--body",
-                    f"{FILED_BUGS_MARKER}\nFiled from this PR's `## Follow-ups`; use these numbers where the "
-                    "PR refers to the bug (for example in a `test.fixme`):\n" + "\n".join(filed)).returncode != 0:
-        log(f"PR #{pr}: posting the filed bug numbers failed")
+                file.write(f"{key}\t{number}\n")
+            numbered[key] = number
+            entries.append((number, bug, suffix, True))
+            seen_entries.add(key)
+
+    if entries:
+        posted = _posted_bug_numbers(pr)
+        lines, queued = [], set()
+        for number, bug, suffix, newly_known in entries:
+            if number in queued:
+                continue
+            if posted is not None:
+                if number in posted:
+                    continue
+            elif not newly_known:
+                continue
+            queued.add(number)
+            lines.append(f"- #{number} {bug}{suffix}")
+        if lines and gh("pr", "comment", str(pr), "-R", repo(), "--body",
+                        f"{FILED_BUGS_MARKER}\nFiled from this PR's `## Follow-ups`; use these numbers where the "
+                        "PR refers to the bug (for example in a `test.fixme`):\n" + "\n".join(lines)).returncode != 0:
+            log(f"PR #{pr}: posting the filed bug numbers failed")
+    return dict(numbered)
 
 
 def follow_ups(pr, issue):
@@ -255,11 +414,9 @@ def follow_ups(pr, issue):
     adopted = adopted_nits([text for text in own if text.startswith(FIX_MARKER)])
     drop_nits = is_follow_up(issue)   # its reviewers moved nits worth doing into Must fix
     ranges = own_code_ranges(pr)
-    seen = open_bug_keys()
-    try:
-        seen.update(filed_bugs_path(pr).read_text().splitlines())   # filed when the PR opened
-    except OSError:
-        pass
+    numbered, bare = read_filed_bugs(pr)
+    recorded = set(numbered)
+    open_keys = None
 
     pr_author = _pr_author(pr)
     followup_authors = []
@@ -270,9 +427,17 @@ def follow_ups(pr, issue):
     for source_author, section_text in noted_sources:
         for kind, text in md.items(section_text):
             if kind == "bug":
-                bug, key, clean = _new_bug(pr, text, seen)
-                if key is not None:
-                    file_bug(pr, src, bug, clean, author=source_author)
+                bug, key, _, clean = _parse_bug(text)
+                if _should_not_create(text, bug, recorded=recorded, bare=bare):
+                    log(f"PR #{pr}: side bug already filed: {bug}")
+                    continue
+                if open_keys is None:
+                    open_keys = open_bug_keys()
+                if _should_not_create(text, bug, recorded=recorded, bare=bare, open_keys=open_keys):
+                    log(f"PR #{pr}: side bug already filed: {bug}")
+                    continue
+                recorded.add(key)
+                file_bug(pr, src, bug, clean, author=source_author)
             elif not drop_nits and (clean := nit_to_file(pr, ranges, adopted, text)) is not None:
                 other += f"- {clean}\n"
                 followup_authors.append(source_author)

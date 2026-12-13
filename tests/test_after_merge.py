@@ -720,3 +720,147 @@ def test_a_citation_on_a_dropped_marker_line_cannot_suppress_an_item(gh, section
     after_merge.follow_ups(1, "2")
     [issue] = gh.created()
     assert "Stale helper wording" in issue["body"]
+
+
+# --- per-key base-failure filing and reuse (#749) ----------------------------------------
+
+BASE_A = "[abc12345] tests/a.py › test_a fails on main"
+BASE_B = "[def67890] tests/b.py › test_b fails on main"
+BASE_C = "[fed98765] tests/c.py › test_c fails on main"
+
+
+def _bug_body(*lines):
+    return "## Follow-ups\n" + "\n".join(f"- [bug] {line}" for line in lines)
+
+
+def test_file_pr_bugs_files_once_per_test_key_reuses_outside_200_and_posts_both(gh, tmp_path, monkeypatch):
+    import subprocess
+    from baton import pr as pr_mod
+    inner = pr_mod.call
+
+    def call(*args, input=None, limit=None):
+        if args[:2] == ("issue", "list"):
+            if "--search" in args:
+                query = args[args.index("--search") + 1]
+                rows = [{"number": 412, "title": "[abc12345] old/path.py › test_a fails on main"}] if "abc12345" in query else []
+                return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(rows), "")
+            # First-200 list omits #412 (simulating an open issue outside the first 200 titles).
+            rows = [{"number": i, "title": f"Unrelated issue {i}"} for i in range(1, 201)]
+            return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(rows), "")
+        return inner(*args, input=input, limit=limit)
+
+    monkeypatch.setattr(pr_mod, "call", call)
+    gh.set(body=_bug_body(
+        f"{BASE_A} — failed twice on main sha1",
+        f"{BASE_B} — failed twice on main sha1",
+        f"{BASE_B} — failed twice on main sha2",
+    ), comments=[])
+    result = after_merge.file_pr_bugs("5", "7")
+    assert result == {"abc12345": "412", "def67890": "900"}
+    assert [c["title"] for c in gh.created()] == [BASE_B]
+    assert (tmp_path / "state" / "filed-bugs-pr-5").read_text().splitlines() == [
+        "abc12345\t412",
+        "def67890\t900",
+    ]
+    posted = gh.pr["comments"][-1]["body"]
+    assert posted.startswith(after_merge.FILED_BUGS_MARKER)
+    assert f"- #412 {BASE_A} (reused)" in posted
+    assert f"- #900 {BASE_B}" in posted
+
+
+@pytest.mark.parametrize("fail_kind", ["list", "search"])
+def test_file_pr_bugs_failed_lookup_files_nothing_and_records_nothing(gh, tmp_path, monkeypatch, fail_kind):
+    import subprocess
+    from baton import pr as pr_mod
+    inner = pr_mod.call
+    failing = {"on": True}
+
+    def call(*args, input=None, limit=None):
+        if failing["on"] and args[:2] == ("issue", "list"):
+            is_search = "--search" in args
+            if (fail_kind == "search") == is_search:
+                return subprocess.CompletedProcess(["gh", *args], 1, "", "gh: bad request (HTTP 400)\n")
+        return inner(*args, input=input, limit=limit)
+
+    monkeypatch.setattr(pr_mod, "call", call)
+    gh.set(body=_bug_body(f"{BASE_A} — failed twice on main"), comments=[])
+    assert after_merge.file_pr_bugs("5", "7") == {}
+    assert gh.created() == []
+    assert not gh.pr["comments"]
+    assert not (tmp_path / "state" / "filed-bugs-pr-5").exists()
+
+    # Once lookup succeeds, a later call files and records normally.
+    failing["on"] = False
+    assert after_merge.file_pr_bugs("5", "7") == {"abc12345": "900"}
+    assert [c["title"] for c in gh.created()] == [BASE_A]
+    assert (tmp_path / "state" / "filed-bugs-pr-5").read_text() == "abc12345\t900\n"
+
+
+def test_follow_ups_honours_recorded_and_legacy_lines_when_open_list_fails(gh, tmp_path):
+    gh.set(title="t", body=_bug_body(
+        f"{BASE_A} — failed twice on main",
+        "Ordinary bug — a.py:10",
+    ), comments=[])
+    assert after_merge.file_pr_bugs("5", "7") == {
+        "abc12345": "900",
+        "ordinary bug": "901",
+    }
+    record = tmp_path / "state" / "filed-bugs-pr-5"
+    with open(record, "a") as file:
+        file.write(md.bug_key(BASE_C) + "\n")
+
+    gh.set(title="t", body=_bug_body(
+        f"{BASE_A} — failed twice on main",
+        "Ordinary bug — a.py:10",
+        f"{BASE_C} — failed twice on main",
+    ), comments=[])
+    gh.fail("issue-list")
+    after_merge.follow_ups("5", "7")
+    assert len(gh.created()) == 2
+
+
+def test_follow_ups_skips_base_failure_matching_pre_change_open_issue(gh):
+    gh.set(title="t", body=_bug_body(f"{BASE_A} — failed twice on main"),
+           open_issues=[BASE_A], comments=[])
+    after_merge.follow_ups("5", "7")
+    assert gh.created() == []
+
+
+def test_file_pr_bugs_reuses_pre_change_open_issue_in_first_200_and_replays_missing_comment(gh, tmp_path):
+    gh.set(title="t", body=_bug_body(f"{BASE_A} — failed twice on main"),
+           open_issues=[{"number": 50, "title": BASE_A}], comments=[])
+    assert after_merge.file_pr_bugs("5", "7") == {"abc12345": "50"}
+    assert gh.created() == []
+    assert (tmp_path / "state" / "filed-bugs-pr-5").read_text() == "abc12345\t50\n"
+    assert f"- #50 {BASE_A} (reused)" in gh.pr["comments"][-1]["body"]
+
+    gh.fail("issue-list")
+    after_merge.follow_ups("5", "7")
+    assert gh.created() == []
+
+    # Crash between filing and posting: replay files nothing twice and posts the missing number.
+    gh.fail("issue-list", False)
+    gh.fail("comment")
+    gh.set(body=_bug_body(f"{BASE_B} — failed twice on main"), open_issues=[], comments=[])
+    assert after_merge.file_pr_bugs("6", "7") == {"def67890": "900"}
+    assert len(gh.created()) == 1
+    assert not gh.pr["comments"]
+
+    gh.fail("comment", False)
+    assert after_merge.file_pr_bugs("6", "7") == {"def67890": "900"}
+    assert len(gh.created()) == 1
+    assert len(gh.pr["comments"]) == 1
+    assert f"- #900 {BASE_B}" in gh.pr["comments"][-1]["body"]
+
+    # Second replay after the comment landed posts nothing more.
+    assert after_merge.file_pr_bugs("6", "7") == {"def67890": "900"}
+    assert len(gh.created()) == 1 and len(gh.pr["comments"]) == 1
+
+
+def test_numbered_bug_triggers_no_lookup_in_either_filer(gh):
+    gh.set(title="t", body=NUMBERED_BODY, open_issues=[], comments=[])
+    assert after_merge.file_pr_bugs("5", "7") == {}
+    after_merge.follow_ups("5", "7")
+    assert gh.created() == []
+    assert not gh.pr["comments"]
+    assert not any(c[:2] == ["issue", "list"] for c in gh.calls())
