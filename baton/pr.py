@@ -20,6 +20,7 @@ import tempfile
 import time
 
 from . import pr_contract
+from .transient import gh_transient as transient
 
 TASK_LINE = re.compile(r"TASK: (partial|complete)")
 
@@ -30,13 +31,6 @@ def task_wanted(reply):
     return wanted[-1] if wanted else ""
 
 
-# A gh failure worth another try: the network or GitHub's edge, not the request (#46).
-TRANSIENT = re.compile(r"TLS handshake timeout|connection reset|connection refused|i/o timeout|unexpected EOF"
-                       r"|timeout awaiting response headers|Client\.Timeout exceeded|error connecting to"
-                       r"|HTTP 5\d\d|Something went wrong while executing your query|secondary rate limit"
-                       r"|no such host|Temporary failure in name resolution|Name or service not known"
-                       r"|Could not resolve host|server misbehaving|network is unreachable|no route to host"
-                       r"|TLS handshake", re.IGNORECASE)
 # Pauses before each retry, in seconds: three retries over about 20 s.
 BACKOFF = (2, 5, 15)
 # The merge stage's longer in-tick backoff: four retries over 110 s (#453).
@@ -70,13 +64,6 @@ def call(*args, input=None, limit=None, kill=False):
         process.wait()
         raise
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-
-
-def transient(result):
-    stderr = result.stderr or ""
-    if re.search(r"HTTP 4\d\d", stderr) and not re.search(r"secondary rate limit", stderr, re.IGNORECASE):
-        return False
-    return bool(TRANSIENT.search(stderr))
 
 
 LABEL_MISSING = re.compile(r"could not add label: '([^']+)' not found")

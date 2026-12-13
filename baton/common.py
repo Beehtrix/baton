@@ -7,6 +7,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .transient import push_transient
+
 # The spec reviser words of a CLI with Write and Edit tools and a per-command denial (bin/spec-prompt.md).
 TOOL_SPEC_TEXT = {
     "SPEC_WRITE_TOOL": " with the Write tool", "SPEC_FILE_NOTE": "",
@@ -438,17 +440,6 @@ def fetch_pull_head(cwd, number, sha):
     return git(cwd, "fetch", "-q", "origin", f"refs/pull/{number}/head") is not None and git(cwd, "rev-parse", "FETCH_HEAD") == sha
 
 
-# Transport and GitHub edge failures are worth a later attempt; everything else is permanent (#151).
-PUSH_TRANSIENT = re.compile(
-    r"TLS handshake timeout|connection reset|connection refused|i/o timeout|unexpected EOF"
-    r"|Could not resolve host|Failed to connect|The remote end hung up|early EOF"
-    r"|(?:HTTP |The requested URL returned error: )5\d\d\b|timed out", re.IGNORECASE)
-PUSH_REJECTED = re.compile(
-    r"\[(?:remote )?rejected\]|hook declined|authentication failed|permission (?:to .* )?denied"
-    r"|could not read username|invalid username or password|protected branch update failed",
-    re.IGNORECASE)
-
-
 @dataclass(frozen=True)
 class PushResult:
     """Outcome of one push: OK is truthy; TRANSIENT marks a category-1 retry (#151)."""
@@ -458,17 +449,6 @@ class PushResult:
 
     def __bool__(self):
         return self.ok
-
-
-def push_transient(stderr):
-    """True when STDERR is a transport or 5xx failure; empty or unclassified stderr is permanent."""
-    text = stderr or ""
-    if PUSH_REJECTED.search(text):
-        return False
-    if re.search(r"(?:HTTP |The requested URL returned error: )4\d\d\b", text, re.IGNORECASE) and not re.search(
-            r"secondary rate limit", text, re.IGNORECASE):
-        return False
-    return bool(PUSH_TRANSIENT.search(text))
 
 
 def push(wt, ref, *, upstream=False, signoff=False, lease=None):

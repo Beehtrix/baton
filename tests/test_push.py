@@ -144,3 +144,12 @@ def test_a_signoff_failure_is_permanent(worktree, monkeypatch):
     monkeypatch.setattr(common, "sign_off", lambda *_: False)
     result = push(worktree.wt, "HEAD", signoff=True)
     assert not result.ok and not result.transient and "sign-off" in result.detail
+
+
+def test_a_transient_diagnostic_only_on_stdout_is_classified_transient(worktree, monkeypatch):
+    commit(worktree.wt, "c.txt", "fix: stdout-transient")
+    stdout = "error: RPC failed; HTTP 500 curl 22"
+    monkeypatch.setattr(session, "run_process",
+                        lambda *a, **k: CompletedProcess(a[0] if a else [], 1, stdout, ""))
+    result = push(worktree.wt, "HEAD")
+    assert not result.ok and result.transient and stdout in result.detail
