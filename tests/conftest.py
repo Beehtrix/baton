@@ -56,16 +56,18 @@ def runner_log_files(root):
     return sorted(Path(str(root)).rglob("runner-*.log"))
 
 
-def deepseek_requests(monkeypatch):
+def deepseek_requests(monkeypatch, replies=None):
     """Fake the HTTP call below `advisor.call_deepseek`: every request body is decoded into the
-    returned list, and each is answered with a handoff."""
+    returned list, and each is answered from REPLIES in order (defaulting to a handoff)."""
     import io
     from baton import advisor
     sent = []
+    queue = list(replies) if replies is not None else None
+    default = {"action": "handoff", "reason": "r", "evidence": []}
 
     def urlopen(request, timeout=0):
         sent.append(json.loads(request.data))
-        reply = {"action": "handoff", "reason": "r", "evidence": []}
+        reply = queue.pop(0) if queue is not None else default
         return contextmanager(lambda: (yield io.BytesIO(json.dumps(
             {"choices": [{"message": {"content": json.dumps(reply)}}]}).encode())))()
     monkeypatch.setattr(advisor.urllib.request, "urlopen", urlopen)

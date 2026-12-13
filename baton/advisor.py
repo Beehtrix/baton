@@ -20,20 +20,23 @@ from pathlib import Path
 import re
 import tempfile
 import time
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 from uuid import uuid4
 
-from . import (agents, claude_cli, credentials, notify, quota, retrospective_analyst, session, statefile,
+from . import (agents, claude_cli, credentials, notify, prompts, quota, retrospective_analyst, session, statefile,
                vendor_policy)
 from .common import analyst_result
 
 LABELS = {"claude": "Claude", "deepseek": "DeepSeek"}
 CLAUDE_OUTPUT_BYTES = 512 * 1024
-PROMPT_VERSION = "8"
-OBSERVATION_PROMPT_VERSION = "4"
-QUESTIONS_PROMPT_VERSION = "6"
+PROMPT_VERSION = "9"
+OBSERVATION_PROMPT_VERSION = "5"
+QUESTIONS_PROMPT_VERSION = "7"
 LOOP_FACTS_VERSION_SUFFIX = "+loop-facts"
+ADVISOR_DOOR_DEFAULT = "advisor marked a one-way door"
+ADVISOR_DOOR_CAP = 200
 KEY = "DEEPSEEK_API_KEY"
 HANDOFF = "handoff"
 ADOPT = "adopt_review_points"   # an extra round the advisor takes on the owner's behalf (ADR 0018)
@@ -131,6 +134,7 @@ class Decision:
     cap: int = -1          # max_extra_rounds, when reaching it meant no advisor call
     grants: int = 0        # the extra rounds spent by then
     facts: str = ""        # the runner-facts line of a backend call (#725), "" on every earlier return
+    one_way_door: str = "" # effective live one-way-door reason, "" when none (ADR 0032)
 
     @property
     def extra_round(self):
@@ -519,7 +523,7 @@ def pending_door(env, point, item, task_kind):
             decision = Decision(HANDOFF, record.get("reason", ""), tuple(record.get("evidence") or ()),
                                 record.get("advised", ""), record.get("failure") or "", previous=True,
                                 backend=record.get("backend") or "deepseek", model=record.get("actual_model", ""),
-                                facts=record.get("facts", ""))
+                                facts=record.get("facts", ""), one_way_door=record["one_way_door"])
             return decision, tuple(record.get("actions") or ()), record["one_way_door"]
     return None
 
@@ -568,6 +572,11 @@ def instructions(actions, category=None, loop_facts=False):
                    "\nFor a local investigation, retry_step means one more attempt of the failed local step "
                    "(author seeding, verification, or worktree preparation) without resetting its budget. "
                    "Preserve local work; do not force destructive cleanup.")
+    system += "\n" + prompts.expand_partials(
+        "{{> advisor-one-way-door}}",
+        (claude_cli.code_root() / "bin" / "partials",),
+        SimpleNamespace(prompt_dir=None),
+    )
     return system
 
 
@@ -722,6 +731,22 @@ class Attempt:
     answers: tuple = ()
     observed_only: bool = False   # a well-formed answer set with a non-grounded case: recorded, never executed
     profile: dict = field(default_factory=dict)
+    advisor_door: str = ""
+
+
+def parse_advisor_door(reply, values):
+    """The bounded, redacted reason when REPLY marks a one-way door with JSON true, else ''."""
+    if reply.get("one_way_door") is not True:
+        return ""
+    raw = reply.get("one_way_door_reason")
+    if not isinstance(raw, str):
+        return ADVISOR_DOOR_DEFAULT
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return ADVISOR_DOOR_DEFAULT
+    cleaned = " ".join(redact(raw, values).split())[:ADVISOR_DOOR_CAP].strip()
+    return cleaned or ADVISOR_DOOR_DEFAULT
 
 
 def attempt_backend(env, cfg, backend, key, key_failure, text, actions, *, category, values, sources, cut_rows,
@@ -786,6 +811,8 @@ def attempt_backend(env, cfg, backend, key, key_failure, text, actions, *, categ
         # The snapshot's own span, never the provider's variant of it.
         spans = [find_quote(quote, recordable) for quote in raw_evidence[:5] if quote not in misses]
         result.evidence = [redact(span.group(), values)[:300] for span in spans if span]
+        if not task:
+            result.advisor_door = parse_advisor_door(reply, values)
         if not result.failure and raw_action == "answer_spec_questions":
             answers = normalize_answers(reply.get("answers"), text, sources, cut_rows)
             for row in answers:
@@ -845,7 +872,7 @@ def door_hit(env, point, item, task_kind, mode, rule, actions, one_way, pending,
     if not live:
         return prior
     return Decision(rule, prior.reason, prior.evidence, prior.advised, failure, previous=True, backend=prior.backend,
-                    model=prior.model, cap=prior.cap, grants=prior.grants)
+                    model=prior.model, cap=prior.cap, grants=prior.grants, one_way_door=one_way)
 
 
 def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=None, rule=HANDOFF, mode=None,
@@ -886,7 +913,8 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
                                          model=model, cap=cap, grants=len(held)), question=question)
         attempt = None if limit else previous_attempt(env, item, point, pending)
     except OSError as error:
-        return Decision(rule, failure=f"could not read advisor state: {type(error).__name__}", previous=True)
+        return Decision(rule, failure=f"could not read advisor state: {type(error).__name__}", previous=True,
+                        one_way_door=one_way if effective == "live" else "")
     if attempt:
         return door_hit(env, point, item, task_kind, effective, rule, actions, one_way, pending, attempt, question=question)
     started = time.monotonic()
@@ -922,8 +950,7 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
               "task_kind": task_kind, "episode": pending[0]["episode"] if pending else decision_id,
               "decision_id": decision_id, "snapshot_sha": digest, "actions": list(actions),
               "prompt_version": version, "mode": effective, "rule": rule, **(task.fields if task else {}),
-              **(fields or {}), **({"facts": facts} if facts else {}), **({"one_way_door": one_way} if one_way else {}),
-              **({"question": question} if question else {})}
+              **(fields or {}), **({"facts": facts} if facts else {})}
     tries = []
     for backend in cfg.backend_order:
         tries.append(attempt_backend(env, cfg, backend, key, key_failure, text, actions, category=category,
@@ -949,9 +976,12 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
     advised, reason, evidence, answers = chosen.advised, chosen.reason, chosen.evidence, chosen.answers
     observed_only, usage = chosen.observed_only, chosen.usage
     profile = {} if failure else chosen.profile
+    advisor_door = "" if failure else chosen.advisor_door
+    effective_door = one_way or (advisor_door if effective == "live" else "")
+    live_door = bool(effective_door) and effective == "live"
     executed = rule
-    refusal = f"one-way door: {one_way}"
-    if not failure and advised != rule and effective == "live" and door:
+    refusal = f"one-way door: {effective_door}"
+    if not failure and live_door:
         failure = refusal
     elif not failure and advised != rule and effective == "live":
         try:
@@ -966,7 +996,7 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
             executed = advised
         else:
             failure = "stale snapshot: the state changed before acting"
-    if door and reserved and not failure.endswith(refusal):
+    if live_door and reserved and not failure.endswith(refusal):
         failure = f"{failure}; {refusal}" if failure else refusal
     resumed = False
     try:
@@ -989,6 +1019,9 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
             recorded.append(saved)
         record.update(advised=advised, reason=reason, evidence=evidence, executed=executed, failure=failure,
                       latency_ms=int((time.monotonic() - started) * 1000), usage=usage,
+                      **({"one_way_door": effective_door} if effective_door else {}),
+                      **({"advisor_door": advisor_door} if advisor_door else {}),
+                      **({"question": question} if effective_door and question else {}),
                       **({"answers": recorded} if recorded else {}), **({"profile": profile} if profile else {}),
                       **evidence_fields(chosen))
         append(env, record)
@@ -1003,7 +1036,8 @@ def advise(env, point, item, snapshot, actions, *, task_kind=None, revalidate=No
                + "".join(f" {name}={miss!r}" for name, miss in misses if miss))
     return Decision("extra_round" if resumed else executed, reason, tuple(evidence), advised, failure, True,
                     answers=answers,
-                    backend=chosen.backend, model=chosen.actual_model, profile=profile, decision_id=decision_id, facts=facts)
+                    backend=chosen.backend, model=chosen.actual_model, profile=profile, decision_id=decision_id,
+                    facts=facts, one_way_door=effective_door if effective == "live" else "")
 
 
 def pending_items(env, task_kind):

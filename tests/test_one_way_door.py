@@ -8,9 +8,11 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from baton import advisor, handoff, pr_commands, session
-from conftest import runner_log
-from test_advisor import adv  # noqa: F401  (fixture)
+from baton import advisor, handoff, pr_commands, retrospective_analyst, session
+from baton.config import Advisor
+from conftest import deepseek_requests, runner_log
+from test_advisor import KEY as ADVISOR_KEY, REAL_CALL, adv  # noqa: F401  (fixture)
+from test_advisor_backends import claude_rows, ran
 from test_review import advised, loop  # noqa: F401  (fixtures)
 
 REAL_DOOR = handoff.one_way_door   # conftest replaces it with a no-match stub
@@ -119,7 +121,8 @@ def assert_one_way_door(adv, world, result, why, advised="extra_round", commente
     if commented:
         [comment] = world.posted
         assert comment.startswith("<!-- baton-handoff reason=review_limit")
-        assert "Round limit reached.\n\nOne-way door: " in comment and "Options: extra_round, handoff." in comment
+        assert f"Round limit reached.\n\nOne-way door: {record['one_way_door']}." in comment
+        assert why in comment and "Options: extra_round, handoff." in comment
         assert advised in comment
     assert not [call for call in world.gh_args() if "needs-verify" in call]
 
@@ -321,6 +324,9 @@ def test_a_capped_live_stop_records_the_door(adv, world):
     assert refusal["question"] == "Round limit reached."
     [comment] = world.posted
     assert "Earlier grant, Advisor (DeepSeek): extra_round: only tests are missing." in comment
+    assert "One-way door: PR #47 has an open data review point." in comment
+    assert "Options: extra_round, handoff." in comment
+    assert result.decision.one_way_door == "PR #47 has an open data review point"
 
 
 def test_a_capped_observe_stop_still_records_the_hit(adv, world):
@@ -425,10 +431,8 @@ def test_a_disabled_advisor_skips_the_rule(adv, world):
     assert rule_reads(world) == []
 
 
-def test_a_fallback_stop_hands_off_once_and_the_second_call_repeats_the_decision(adv, world):
-    adv.replies = [RETRY]
-    settings(adv)
-    world.comments["47"] = [review_comment(1, ("data", "open"))]
+def fallback_then_replay(adv, world):
+    """Run the fallback call, check it posts nothing, and return the later replay call's result."""
     first = handoff.perform(adv.env, "review_author_state_failed", kind="pr", number=47, title="t",
                             text="RESULT: failed recording PR authors", hooks=world.hooks, snapshot="s",
                             observed_actions=("retry_step",), fallback=True)
@@ -436,7 +440,16 @@ def test_a_fallback_stop_hands_off_once_and_the_second_call_repeats_the_decision
     assert world.posted == [] and world.edits == []
     second = handoff.perform(adv.env, "review_author_state_failed", kind="pr", number=47, title="t",
                              text="RESULT: failed recording PR authors", hooks=world.hooks)
-    assert second.action == "handoff" and second.handed_off and len(adv.calls) == 1
+    assert second.action == "handoff"
+    return second
+
+
+def test_a_fallback_stop_hands_off_once_and_the_second_call_repeats_the_decision(adv, world):
+    adv.replies = [RETRY]
+    settings(adv)
+    world.comments["47"] = [review_comment(1, ("data", "open"))]
+    second = fallback_then_replay(adv, world)
+    assert second.handed_off and len(adv.calls) == 1
     [comment] = world.posted
     assert "Options: retry_step, handoff." in comment
     assert "chose retry_step: the seed may work again" in comment
@@ -522,3 +535,191 @@ def test_an_unmatched_stop_at_author_state_still_returns_the_advisors_action(adv
     assert len(advised.advice_calls) == 1
     assert [a for a in advised.agents if a["role"] == "review"]
     assert not [c for c in handoff_comments(advised) if "One-way door" in c]
+
+
+# --- advisor-marked one-way doors (ADR 0032 Decision 4, #922) ----------------------------------------
+
+def stub_backend(adv, monkeypatch, backend, replies):
+    """Stub BACKEND below call_deepseek / call_claude so replies go through real parsing."""
+    monkeypatch.setattr(advisor, "call_deepseek", REAL_CALL)
+    monkeypatch.setattr(advisor, "settings", lambda env: Advisor(
+        env_file=adv.env_file, backend_order=(backend,), mode=adv.mode))
+    if backend == "deepseek":
+        return deepseek_requests(monkeypatch, replies)
+    sent, queue = [], list(replies)
+
+    def process(command, prompt, workspace, env, seconds, max_bytes):
+        sent.append(command[command.index("--system-prompt") + 1])
+        return ran(claude_rows(queue.pop(0)))
+    monkeypatch.setattr(retrospective_analyst, "bounded_process", process)
+    return sent
+
+
+@pytest.mark.parametrize("backend", ["claude", "deepseek"])
+def test_advisor_only_mark_refuses_recovery_with_no_grant_or_reservation(adv, world, monkeypatch, backend):
+    settings(adv)
+    mark = "drops the user_sessions table"
+    sent = stub_backend(adv, monkeypatch, backend, [{**EXTRA, "one_way_door": True, "one_way_door_reason": mark}])
+    revalidated = []
+    result = handoff.perform(adv.env, "review_limit", kind="pr", number=47, title="t", text="Round limit reached.",
+                             hooks=world.hooks, snapshot="snapshot", observed_actions=("extra_round",),
+                             revalidate=lambda: revalidated.append(True) or True, grant_round="2")
+    assert len(sent) == 1 and revalidated == []
+    assert_one_way_door(adv, world, result, mark)
+    [record] = decisions(adv)
+    assert record["advisor_door"] == mark
+    assert result.decision.one_way_door == mark
+    assert advisor.reservations(adv.env, "review_limit", 47) == {}
+
+
+def test_advisor_only_mark_with_handoff_action_uses_one_way_door_comment(adv, world, monkeypatch):
+    settings(adv)
+    mark = "changes an accepted ADR's decision"
+    stub_backend(adv, monkeypatch, "deepseek", [
+        {"action": "handoff", "reason": "owner must approve the ADR change", "evidence": [],
+         "one_way_door": True, "one_way_door_reason": mark},
+    ])
+    result = stop(adv, world)
+    assert result.action == "handoff" and result.handed_off
+    [record] = decisions(adv)
+    assert record["advised"] == "handoff" and record["executed"] == "handoff"
+    assert record["failure"] == f"one-way door: {mark}"
+    assert result.decision.failure == f"one-way door: {mark}"
+    assert record["one_way_door"] == mark and record["advisor_door"] == mark
+    assert record["question"] == "Round limit reached."
+    assert result.decision.one_way_door == mark
+    assert not world.grant_file.exists() and world.grant_at_edit == [False]
+    assert world.edits and "ready-for-human" in world.edits[0]
+    [comment] = world.posted
+    assert f"Round limit reached.\n\nOne-way door: {mark}.\nOptions: extra_round, handoff." in comment
+
+
+@pytest.mark.parametrize("extra_fields", [
+    {},
+    {"one_way_door_reason": "   \n\t  "},
+    {"one_way_door_reason": 123},
+])
+def test_advisor_mark_reason_falls_back_when_empty_or_non_string(adv, world, monkeypatch, extra_fields):
+    settings(adv)
+    stub_backend(adv, monkeypatch, "deepseek", [{**EXTRA, "one_way_door": True, **extra_fields}])
+    result = stop(adv, world)
+    assert_one_way_door(adv, world, result, "advisor marked a one-way door")
+    assert decisions(adv)[0]["advisor_door"] == "advisor marked a one-way door"
+
+
+def test_advisor_mark_reason_is_redacted_and_bounded(adv, world, monkeypatch):
+    settings(adv)
+    raw = f"migrates data using {ADVISOR_KEY} " + ("x" * 500)
+    stub_backend(adv, monkeypatch, "deepseek", [{**EXTRA, "one_way_door": True, "one_way_door_reason": raw}])
+    result = stop(adv, world)
+    assert result.action == "handoff" and result.handed_off
+    [record] = decisions(adv)
+    door = record["one_way_door"]
+    assert ADVISOR_KEY not in door and "[redacted]" in door
+    assert len(door) <= 200 and record["advisor_door"] == door
+    assert ADVISOR_KEY not in world.posted[0]
+
+
+@pytest.mark.parametrize("mark_fields, expected_advisor_door", [
+    ({"one_way_door": False}, None),
+    ({}, None),
+    ({"one_way_door": True, "one_way_door_reason": "also touches production"}, "also touches production"),
+])
+def test_rule_match_cannot_be_cleared_and_keeps_rule_reason_alongside_advisor_mark(
+        adv, world, monkeypatch, mark_fields, expected_advisor_door):
+    settings(adv)
+    world.comments["47"] = [review_comment(1, ("security", "open"))]
+    stub_backend(adv, monkeypatch, "deepseek", [{**EXTRA, **mark_fields}])
+    rule_why = "PR #47 has an open security review point"
+    result = stop(adv, world)
+    assert_one_way_door(adv, world, result, rule_why)
+    [record] = decisions(adv)
+    assert record["one_way_door"] == rule_why
+    assert record.get("advisor_door") == expected_advisor_door
+    assert result.decision.one_way_door == rule_why
+
+
+def test_observe_mode_records_advisor_mark_without_changing_outcome(adv, world, monkeypatch):
+    adv.mode = "observe"
+    settings(adv)
+    mark = "starts new spending"
+    stub_backend(adv, monkeypatch, "deepseek", [{**EXTRA, "one_way_door": True, "one_way_door_reason": mark}])
+    result = stop(adv, world)
+    assert result.action == "handoff" and result.handed_off
+    assert result.decision.one_way_door == ""
+    [record] = decisions(adv)
+    assert record["executed"] == "handoff" and record["advisor_door"] == mark
+    assert "one_way_door" not in record and "question" not in record
+    assert "One-way door" not in "".join(world.posted)
+    assert not world.grant_file.exists()
+
+
+@pytest.mark.parametrize("backend", ["claude", "deepseek"])
+@pytest.mark.parametrize("bad_mark", ["true", 1, None])
+def test_malformed_advisor_mark_is_ignored_without_failing_the_stop(adv, world, monkeypatch, backend, bad_mark):
+    settings(adv)
+    stub_backend(adv, monkeypatch, backend, [{**EXTRA, "one_way_door": bad_mark, "one_way_door_reason": "ignored"}])
+    result = stop(adv, world)
+    assert result.action == "extra_round" and not result.handed_off
+    assert result.decision.one_way_door == ""
+    [record] = decisions(adv)
+    assert record["executed"] == "extra_round" and not record["failure"]
+    assert "one_way_door" not in record and "advisor_door" not in record and "question" not in record
+    assert world.grant_file.exists() and world.posted == [] and world.edits == []
+
+
+def test_advisor_only_mark_from_fallback_replays_without_calling_backend_again(adv, world, monkeypatch):
+    settings(adv)
+    mark = "touches a production release"
+    sent = stub_backend(adv, monkeypatch, "deepseek", [{**RETRY, "one_way_door": True, "one_way_door_reason": mark}])
+    second = fallback_then_replay(adv, world)
+    assert second.handed_off and len(sent) == 1
+    [comment] = world.posted
+    assert "Options: retry_step, handoff." in comment
+    assert "chose retry_step: the seed may work again" in comment
+    assert f"One-way door: {mark}." in comment
+    assert world.edits and "ready-for-human" in world.edits[0]
+    assert advisor.pending_decisions(adv.env, "pr", 47) == []
+
+
+@pytest.mark.parametrize("backend", ["claude", "deepseek"])
+@pytest.mark.parametrize("variant, point, kind, actions, expected_version", [
+    ("granting", "review_limit", "pr", ("extra_round",), "9"),
+    ("typed", "review_author_state_failed", "pr", ("retry_step",), "5"),
+    ("questions", "spec_questions", "issue", ("answer_spec_questions",), "7"),
+])
+def test_both_adapters_send_expanded_one_way_door_partial_and_bumped_versions(
+        adv, world, monkeypatch, backend, variant, point, kind, actions, expected_version):
+    settings(adv)
+    reply = {"action": "handoff", "reason": "owner should decide", "evidence": []}
+    sent = stub_backend(adv, monkeypatch, backend, [reply])
+    handoff.perform(adv.env, point, kind=kind, number=47, title="t", text="Stopped.",
+                    hooks=world.hooks, snapshot="snapshot", observed_actions=actions)
+    assert len(sent) == 1
+    system = sent[0]["messages"][0]["content"] if backend == "deepseek" else sent[0]
+    assert "{{>" not in system
+    for phrase in (
+        "one_way_door",
+        "one_way_door_reason",
+        "delete or migrate user data",
+        "touch production or a release",
+        "change an accepted ADR's decision",
+        "start new spending",
+    ):
+        assert phrase in system
+    [record] = decisions(adv)
+    assert record["prompt_version"] == expected_version
+
+
+def test_reply_task_ignores_advisor_one_way_door_mark(adv, monkeypatch):
+    stub_backend(adv, monkeypatch, "deepseek", [
+        {"action": "record_profile", "reason": "profiled", "evidence": [], "profile": {"tier": "small"},
+         "one_way_door": True, "one_way_door_reason": "should be ignored"},
+    ])
+    task = advisor.ReplyTask("record_profile", "PROFILE THIS", "intake-1", lambda raw, values: raw)
+    decision = advisor.advise(adv.env, "intake", 12, "a snapshot", ("record_profile",), task_kind="issue",
+                              rule="standard_tier", mode="live", task=task)
+    assert decision.action == "record_profile" and decision.one_way_door == "" and not decision.failure
+    assert decision.profile == {"tier": "small"}
+    [record] = decisions(adv)
+    assert "advisor_door" not in record and "one_way_door" not in record

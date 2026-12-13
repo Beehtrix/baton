@@ -294,7 +294,8 @@ def test_the_claude_call_is_isolated_and_the_snapshot_stays_off_argv(dual, monke
     [call] = dual.processes
     command = call["command"]
     assert command == [
-        "claude", "--safe-mode", "-p", "--model", "opus", "--effort", "medium", "--system-prompt", advisor.SYSTEM + "\n" + advisor.ROUNDS_SYSTEM,
+        "claude", "--safe-mode", "-p", "--model", "opus", "--effort", "medium", "--system-prompt",
+        advisor.instructions(("handoff", "extra_round")),
         "--output-format", "stream-json", "--verbose", "--tools", "", "--disallowedTools", "*",
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
         "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--permission-mode", "dontAsk",
@@ -313,7 +314,7 @@ def test_both_backends_get_the_same_instructions(dual):
     dual.claude = [ran(claude_rows(answer_reply()[0]))]
     ask(dual)
     command = dual.processes[0]["command"]
-    assert command[command.index("--system-prompt") + 1] == advisor.SYSTEM + "\n" + advisor.QUESTIONS_SYSTEM
+    assert command[command.index("--system-prompt") + 1] == advisor.instructions(("handoff", "answer_spec_questions"))
 
 
 def test_a_reply_task_gives_claude_its_own_system_text(dual):
