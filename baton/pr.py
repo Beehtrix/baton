@@ -5,8 +5,10 @@ calls the bash helpers made, and keeps their exit codes. Commands that change th
 print JSON: `changed`, and `log` for a runner.log line that bash writes.
 """
 
-from . import check_verdicts, checks, names, session, statefile
+from . import check_verdicts, checks, github_app, names, session, statefile
 import argparse
+import atexit
+from contextvars import ContextVar
 from fnmatch import fnmatchcase
 import json
 import os
@@ -20,7 +22,7 @@ import tempfile
 import time
 
 from . import pr_contract
-from .transient import gh_transient as transient
+from .transient import gh_transient
 
 TASK_LINE = re.compile(r"TASK: (partial|complete)")
 
@@ -44,15 +46,163 @@ def retry(backoff):
     return {} if backoff is BACKOFF else {"backoff": backoff}
 
 
-def call(*args, input=None, limit=None, kill=False):
-    """One `gh ARGS` run. KILL uses SIGKILL at the limit for hard deadlines."""
+UNSET = object()   # `app` not given: the bound session's config.github_app
+MINT_LIMIT = 30    # seconds: the longest a token mint may take, whatever the call's own bound
+TOKEN_VARIABLES = ("GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+CREDENTIAL_REJECTED = re.compile(r"\bHTTP 401\b|bad credentials", re.IGNORECASE)
+GH_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+API_REPOSITORY = re.compile(r"/?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:[/?#]|$)")
+DURATION = re.compile(r"(\d+(?:\.\d+)?)([smhd]?)")
+UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+_tokens = {}       # (app id, key file, installation id) -> AppTokens: a reload with the same App keeps its cache
+_reported = set()  # (repository, reason) already sent outside serve, until a mint for the repository succeeds
+_outer = ContextVar("baton_pr_outer", default=None)   # (app, until, hook) of the gh call being reconciled
+_empty_config = []
+
+
+def transient(result):
+    """gh_transient, except that a failed mint is never worth a retry."""
+    return not mint_failed(result) and gh_transient(result)
+
+
+class MintFailure(subprocess.CompletedProcess):
+    """The result of a call that never ran `gh`: no installation token could be had for it."""
+
+
+def mint_failed(result):
+    """Whether RESULT is a mint failure (#883), which no response of a `gh` run can be."""
+    return isinstance(result, MintFailure)
+
+
+def limit_seconds(limit):
+    """LIMIT as seconds: a number, or a GNU `timeout` duration (a number with an s, m, h or d suffix)."""
+    if limit is None or isinstance(limit, (int, float)):
+        return limit
+    found = DURATION.fullmatch(str(limit))
+    if not found:
+        raise ValueError(f"not a timeout duration: {limit!r}")
+    return float(found[1]) * UNITS[found[2]]
+
+
+def target_repository(args):
+    """The OWNER/NAME a `gh ARGS` call acts on, read from its arguments; None when they name none."""
+    for index, arg in enumerate(args):
+        value = args[index + 1] if index + 1 < len(args) else ""
+        if arg in ("-R", "--repo"):
+            return value if GH_REPOSITORY.fullmatch(value) else None
+        if arg.startswith("--repo=") and GH_REPOSITORY.fullmatch(arg[7:]):
+            return arg[7:]
+    if args[:1] != ("api",):
+        return None
+    if "graphql" in args:
+        fields = {}
+        for index, arg in enumerate(args[:-1]):
+            if arg in ("-f", "-F", "--field", "--raw-field") and "=" in args[index + 1]:
+                key, _, value = args[index + 1].partition("=")
+                fields[key] = value
+        owner, name = fields.get("owner"), fields.get("name", fields.get("repo"))
+        repository = f"{owner}/{name}"
+        return repository if owner and name and GH_REPOSITORY.fullmatch(repository) else None
+    for arg in args[1:]:
+        if found := API_REPOSITORY.match(arg):
+            return found[1]
+    return None
+
+
+def configured_app(app=UNSET):
+    """APP, or the App of the call being reconciled, or the bound session's github_app."""
+    if app is not UNSET:
+        return app
+    outer = _outer.get()
+    if outer is not None:
+        return outer[0]
+    current = session.bound()   # an unbound process has no configured App, and loading one here would be a side effect
+    return current.config.github_app if current is not None else None
+
+
+def _app_tokens(app):
+    key = (app.app_id, str(app.key_file), app.installation_id)
+    if key not in _tokens:
+        _tokens[key] = github_app.AppTokens(app.app_id, app.key_file, app.installation_id)
+    return _tokens[key]
+
+
+def _empty_config_dir():
+    """A runner-owned directory with no `gh` login in it, for GH_CONFIG_DIR."""
+    if not _empty_config:
+        _empty_config.append(tempfile.mkdtemp(prefix="baton-gh-config-"))
+        atexit.register(shutil.rmtree, _empty_config[0], True)
+    return _empty_config[0]
+
+
+def _app_tools(token):
+    """The session's tools variables with only the App token to authenticate `gh` (#883)."""
+    tools = {name: value for name, value in session.resolve().tools.items() if name not in TOKEN_VARIABLES}
+    return {**tools, "GH_TOKEN": token, "GH_HOST": "github.com", "GH_CONFIG_DIR": _empty_config_dir()}
+
+
+def _mint_failure(args, repository, reason, hook):
+    """Report a failed mint and return the result that stands for it."""
+    where = repository or "an unknown repository"
+    if hook is not None:
+        hook(where, reason)
+    elif (where, reason) not in _reported:
+        _reported.add((where, reason))
+        from . import notify   # notify imports this module
+        notify.log(f"GitHub App token for {where} failed: {reason}")
+        if notify.configured():
+            notify.deliver(notify.label(), "GitHub App token failed", f"{where}: {reason}", False)
+    return MintFailure(["gh", *args], 1, "", f"GitHub App token for {where} failed: {reason}")
+
+
+def authenticate(args, app, limit, hook):
+    """For a call under APP: (the child's variables, the LIMIT left after the mint), or a MintFailure
+    (no `gh` may start), or the deadline result when the mint left nothing."""
+    repository = target_repository(args)
+    if repository is None:
+        return _mint_failure(args, None, "the gh arguments name no repository", hook)
+    started = time.monotonic()
+    seconds = limit_seconds(limit)
+    deadline = started + (MINT_LIMIT if seconds is None else min(MINT_LIMIT, seconds))
+    try:
+        token = _app_tokens(app).token(repository, deadline)
+    except github_app.GitHubAppError as error:
+        return _mint_failure(args, repository, str(error), hook)
+    _reported.difference_update({entry for entry in _reported if entry[0] == repository})
+    if hook is not None:
+        hook(repository, None)   # reason None: a mint for the repository succeeded
+    if seconds is not None:
+        seconds = int(max(seconds - (time.monotonic() - started), 0) * 1000) / 1000
+        if not seconds:
+            return subprocess.CompletedProcess(["gh", *args], 124, "", "deadline reached")
+        limit = seconds
+    return _app_tools(token), limit
+
+
+def call(*args, input=None, limit=None, kill=False, app=UNSET, on_mint_failure=None):
+    """One `gh ARGS` run. KILL uses SIGKILL at the limit for hard deadlines. With an App configured
+    (APP, else the one of the call being reconciled, else the session's), the run uses the installation
+    token of the repository ARGS name; without a token it is a MintFailure and no process starts (#883)."""
+    app = configured_app(app)
+    extra = {}
+    if app is not None:
+        outer = _outer.get()
+        if outer is not None and outer[1] is not None:   # a lookup of a reconciliation gets what is left
+            limit = deadline_budget(outer[1], limit)
+        if limit is not None and not limit_seconds(limit):
+            return subprocess.CompletedProcess(["gh", *args], 124, "", "deadline reached")
+        authenticated = authenticate(args, app, limit, on_mint_failure or (outer[2] if outer else None))
+        if isinstance(authenticated, subprocess.CompletedProcess):
+            return authenticated
+        extra["env"], limit = authenticated
     if limit is None:
-        return session.run_process(["gh", *args], input=input, text=True, capture_output=True, check=False)
+        return session.run_process(["gh", *args], input=input, text=True, capture_output=True, check=False, **extra)
     command = ["timeout", *(["-s", "KILL"] if kill else []), str(limit), "gh", *args]
     # `timeout` leads its own process group from the start, so an interrupted wait can kill the
     # whole tree: subprocess.run would kill only `timeout` and leave `gh` running (#517).
     process = session.start_process(command, stdin=None if input is None else subprocess.PIPE, text=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **extra)
     try:
         stdout, stderr = process.communicate(input)
     except BaseException:
@@ -155,7 +305,7 @@ def _landed(args, input):
     """For a write that may have reached GitHub before its answer was lost: the result it
     would have given, None when it confirmably did not land, or UNKNOWN when the lookup was
     unreadable (the write is then not repeated, #151 section 3). Idempotent calls return None."""
-    repo = _option(args, "-R")
+    repo = _option(args, "-R") or target_repository(args)
     scope = ["-R", repo] if repo else []
     if args[1:2] == ("comment",) and args[0] in ("issue", "pr") and len(args) > 2:
         text = _option(args, "--body")
@@ -221,7 +371,8 @@ def _landed(args, input):
     return None
 
 
-def gh(*args, input=None, limit=None, reconcile=None, repeat=None, until=None, quiet=False, backoff=BACKOFF):
+def gh(*args, input=None, limit=None, reconcile=None, repeat=None, until=None, quiet=False, backoff=BACKOFF,
+       app=UNSET, on_mint_failure=None):
     """`gh ARGS`, retried on transient failures (TLS or connection errors, 502/503/504, the
     secondary rate limit) with BACKOFF; a 4xx or any other failure is returned at once. Before
     retrying a write that is not idempotent (a comment, `pr create`, `issue create`,
@@ -233,35 +384,89 @@ def gh(*args, input=None, limit=None, reconcile=None, repeat=None, until=None, q
     REPEAT replaces `transient` as the test for an inner repeat (a call that must not be resent
     after an inconclusive failure). UNTIL is a wall-clock time (`time.time()`): every call gets only
     the time left, is killed then, and none starts after it (#151). QUIET keeps a final transient
-    failure out of runner.log, for a read-only command that reports it on stderr."""
+    failure out of runner.log, for a read-only command that reports it on stderr.
+
+    With an App configured (APP, else the session's), the call runs on the installation token of the
+    repository its arguments name (#883); the lookups of a reconciliation use the same App and what is
+    left of UNTIL. A credential rejection (401) drops the token and, by the same guards that decide a
+    repeat, replays the call once. No token: a MintFailure result (mint_failed), reported to
+    ON_MINT_FAILURE(repository, reason) when given (reason None: a mint succeeded)."""
     retryable = repeat or transient
+    outer = _outer.get()
+    app = configured_app(app)
+    if until is None and outer is not None and app is not None:
+        until = outer[1]
+    on_mint_failure = on_mint_failure or (outer[2] if outer is not None else None)
+    # `call` resolves the session's App itself, so a None that overrides one must be passed down too.
+    extra = {} if app is None and configured_app() is None else {"app": app, "on_mint_failure": on_mint_failure}
+    refreshed = False
 
     def attempt():
         if until is None:
-            return call(*args, input=input, limit=limit)
+            return call(*args, input=input, limit=limit, **extra)
         budget = deadline_budget(until, limit)
         if budget:
-            result = call(*args, input=input, limit=budget, kill=True)
-            if time.time() < until:
+            result = call(*args, input=input, limit=budget, kill=True, **extra)
+            if mint_failed(result) or time.time() < until:
                 return result
         return subprocess.CompletedProcess(["gh", *args], 124, "", "deadline reached")
 
-    result = attempt()
+    def reconciling(function, *inputs):
+        """FUNCTION run as the lookups of this call: same App, same deadline, same report hook."""
+        token = _outer.set((app, until, on_mint_failure)) if app is not None else None
+        try:
+            return function(*inputs)
+        finally:
+            if token is not None:
+                _outer.reset(token)
+
+    def rejected(result):
+        return (app is not None and not refreshed and result.returncode != 0 and not mint_failed(result)
+                and CREDENTIAL_REJECTED.search(result.stderr or ""))
+
+    def settled(result):
+        """The result to return instead of another try, or None when the call did not land."""
+        if reconcile is not None:
+            state = reconciling(reconcile)
+            if state == "landed":
+                return subprocess.CompletedProcess(result.args, 0, "", "")
+            return None if state == "absent" else result
+        done = reconciling(_landed, args, input)
+        return None if done is None else result if done == UNKNOWN else done
+
+    def after_rejection(result):
+        """The result to return instead of a replay, or None to replay once with a fresh token."""
+        nonlocal refreshed
+        refreshed = True
+        _app_tokens(app).drop(target_repository(args))
+        if repeat is not None:
+            return None if repeat(result) else result
+        return settled(result)
+
+    def step():
+        """One attempt: (its result, whether that result is final)."""
+        result = attempt()
+        if rejected(result):
+            settled = after_rejection(result)
+            if settled is not None:
+                return settled, True
+            result = attempt()
+        return result, mint_failed(result)
+
+    result, final = step()
+    if final:
+        return result
     for pause in backoff:
         if result.returncode == 0 or not retryable(result) or (until is not None and time.time() + pause >= until):
             break
         sleep(pause)
-        if reconcile is not None:
-            state = reconcile()
-            if state == "landed":
-                return subprocess.CompletedProcess(result.args, 0, "", "")
-            if state != "absent":
-                return result
-        elif (done := _landed(args, input)) is not None:
-            return result if done == UNKNOWN else done
-        result = attempt()
+        if (stop := settled(result)) is not None:
+            return stop
+        result, final = step()
+        if final:
+            return result
     if result.returncode != 0 and retryable(result):
-        if reconcile is not None and reconcile() == "landed":
+        if reconcile is not None and reconciling(reconcile) == "landed":
             return subprocess.CompletedProcess(result.args, 0, "", "")
         from . import notify   # notify imports this module
         if not quiet:
@@ -279,7 +484,7 @@ def deadline_budget(until, limit=None):
     """Round down to milliseconds. A zero budget must never reach GNU timeout."""
     left = until - time.time()
     if limit is not None:
-        left = min(left, limit)
+        left = min(left, limit_seconds(limit))
     return int(max(left, 0) * 1000) / 1000
 
 

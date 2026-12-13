@@ -90,6 +90,7 @@ class Supervisor:
         self.outbox = queue.Queue()   # FIFO: a repository's alert goes before its notice
         self.worker = None
         self.alerted = set()   # repositories whose current failure streak got its alert
+        self.minted = set()   # (repository, reason) of App token failures already alerted, until a mint works
         self.config = None   # the last valid one
         self.children = {}   # repository -> its running child
         self.eligible = {}   # repository -> the clock time it may start again
@@ -179,6 +180,16 @@ class Supervisor:
             self.worker = threading.Thread(target=self.work, daemon=True)
             self.worker.start()
         self.outbox.put((name, title, text))
+
+    def mint_failure(self, repo, reason):
+        """A listing call's App token mint failed (REASON), or succeeded (REASON None). The journal
+        hears it; one alert per repository and reason is queued until a mint for the repository works."""
+        if reason is None:
+            self.minted -= {entry for entry in self.minted if entry[0] == repo}
+        elif (repo, reason) not in self.minted:
+            self.minted.add((repo, reason))
+            self.log(f'{repo}: GitHub App token failed: {reason}')
+            self.notify(repo, 'GitHub App token failed', f'{repo}: {reason}')
 
     def work(self):
         while True:
@@ -314,7 +325,8 @@ class Supervisor:
         if len(due) <= free:
             starts = [(name, None, False) for name in due]
         else:
-            listings = self.list_repos(config, due, clock=self.clock, cache=self.owner_cache, log=self.log)
+            hook = {'on_mint_failure': self.mint_failure} if config.github_app else {}
+            listings = self.list_repos(config, due, clock=self.clock, cache=self.owner_cache, log=self.log, **hook)
             # Children that finished while we listed are reaped so slots stay accurate.
             self.reap()
             free = config.scheduling.max_parallel - len(self.running())

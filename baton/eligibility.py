@@ -323,6 +323,8 @@ def inherited_now(repo, issue, owner, state=None):
         return True
     from . import pr as pr_helpers
     result = pr_helpers.gh("api", f"repos/{repo}/issues/{issue}/parent", quiet=True)
+    if pr_helpers.mint_failed(result):
+        return None   # inheritance unknown: a 404 from the installation lookup is not "no parent"
     if result.returncode != 0:
         text = f"{result.stdout or ''}{result.stderr or ''}"
         return False if re.search(r"\b404\b|Not Found", text) else None
@@ -696,11 +698,11 @@ def _turns(due, listings, *, order, last_child, born, now, dropped, hour, weight
     return chosen
 
 
-def default_gh_json(*args, limit=CALL_LIMIT, until=None, quiet=False):
+def default_gh_json(*args, limit=CALL_LIMIT, until=None, quiet=False, **app):
     """GitHub JSON via baton.pr.gh; None on failure. The call and its retries end by UNTIL
-    (`time.time()`)."""
+    (`time.time()`). APP carries pr.gh's `app` and `on_mint_failure` when the caller has them."""
     from . import pr as pr_helpers
-    result = pr_helpers.gh(*args, limit=limit, until=until, quiet=quiet)
+    result = pr_helpers.gh(*args, limit=limit, until=until, quiet=quiet, **app)
     if result.returncode != 0:
         return None
     try:
@@ -710,9 +712,10 @@ def default_gh_json(*args, limit=CALL_LIMIT, until=None, quiet=False):
 
 
 def list_due(config, names, *, gh_json=None, clock=None, stop=None, cache=None, log=None,
-             call_limit=CALL_LIMIT, budget=PASS_BUDGET):
+             call_limit=CALL_LIMIT, budget=PASS_BUDGET, on_mint_failure=None):
     """List each due repository. Stop between calls; bound each call and the pass; never write.
-    A repository not listed in time, or after a stop, comes back failed."""
+    A repository not listed in time, or after a stop, comes back failed. The calls use CONFIG's
+    GitHub App, so a reloaded config changes them (#883); ON_MINT_FAILURE(repository, reason) hears a failed mint."""
     clock = clock or time.monotonic
     cache = {} if cache is None else cache
     deadline = clock() + budget
@@ -720,7 +723,8 @@ def list_due(config, names, *, gh_json=None, clock=None, stop=None, cache=None, 
     if gh_json is None:
         def gh_json(*args):   # one call and its retries get what is left of both bounds
             until = time.time() + min(call_limit, deadline - clock())
-            return default_gh_json(*args, limit=call_limit, until=until)
+            return default_gh_json(*args, limit=call_limit, until=until, app=config.github_app,
+                                   on_mint_failure=on_mint_failure)
 
     def bounded(*args):
         if clock() >= deadline or stop and stop():

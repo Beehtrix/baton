@@ -59,6 +59,11 @@ def bind(value):
     return _active.set(value)
 
 
+def bound():
+    """The bound session, or None: unlike resolve(), it never loads a config to make one."""
+    return _active.get()
+
+
 def resolve(value=None):
     if value is not None:
         if not isinstance(value, Session):

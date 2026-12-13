@@ -319,8 +319,8 @@ class Advisor:
 
 @dataclass(frozen=True)
 class GitHubApp:
-    """Optional (#882, ADR 0047): the GitHub App the runner will act as. Offline setup only until #889:
-    `--validate` checks it and baton.github_app can mint from it, but no GitHub caller uses it yet."""
+    """Optional (#882, ADR 0047): the GitHub App the runner acts as. When set, every `gh` call through
+    baton.pr runs on the installation token of its target repository (#883), with no fallback."""
     app_id: int
     key_file: Path
     bot_login: str
