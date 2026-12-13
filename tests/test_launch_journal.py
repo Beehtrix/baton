@@ -7,6 +7,7 @@ launches nothing, runs no git in the worktree and picks no vendor."""
 import contextlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 
 from conftest import fake_agent_run
@@ -335,8 +336,11 @@ def test_no_stop_gets_more_than_one_resume_and_one_redo(tmp_path, subtests):
         vendors, total = scenario(redo, fault, patch, None)
         assert vendors == ["codex", "codex", "claude"]
     for stop in range(1, total + 1):
-        with subtests.test(stop=stop), fresh_recovery(tmp_path / f"stop-{stop}") as (redo, fault, patch):
-            patch.setattr(handoff, "DELAYS", (0, 300))
-            _watch_handoffs(patch)
-            vendors, _ = scenario(redo, fault, patch, stop)
-            assert vendors.count("codex") <= 2 and vendors.count("claude") <= 1, vendors
+        stop_dir = tmp_path / f"stop-{stop}"
+        with subtests.test(stop=stop):
+            with fresh_recovery(stop_dir) as (redo, fault, patch):
+                patch.setattr(handoff, "DELAYS", (0, 300))
+                _watch_handoffs(patch)
+                vendors, _ = scenario(redo, fault, patch, stop)
+                assert vendors.count("codex") <= 2 and vendors.count("claude") <= 1, vendors
+            shutil.rmtree(stop_dir)   # only a passed stop: a failure leaves the subtest before this line

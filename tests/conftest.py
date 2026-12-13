@@ -528,6 +528,17 @@ def make_worktree(tmp_path):
     return SimpleNamespace(origin=origin, repo=repo, wt=wt, branch="cursor/issue-297")
 
 
+@pytest.fixture(autouse=True, scope="session")
+def git_template_without_sample_hooks(tmp_path_factory):
+    """`git init` and `git clone` copy ~14 sample hooks into every repository; a test repo needs none.
+    The template holds an empty hooks/ directory, which tests that write a hook rely on."""
+    template = tmp_path_factory.mktemp("git-template")
+    (template / "hooks").mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("GIT_TEMPLATE_DIR", str(template))
+        yield template
+
+
 @pytest.fixture(autouse=True)
 def process_time_zone_follows_TZ():
     """Call tzset() before the yield: the previous test's monkeypatch has restored TZ by now,

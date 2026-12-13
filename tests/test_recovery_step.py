@@ -7,6 +7,7 @@ unverified tree and hand an unfinished discard off."""
 import contextlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -177,8 +178,11 @@ def test_a_runner_stop_at_any_call_of_a_discard_loses_nothing_and_never_launches
     with fresh_recovery(tmp_path / "dry-run") as (redo, fault, patch):
         calls = measure_discard_calls(redo, fault, patch, scenario, variant)
     for stop, label in enumerate(calls, start=1):
-        with subtests.test(stop=stop, call=label), fresh_recovery(tmp_path / f"stop-{stop}") as (redo, fault, patch):
-            check_discard_stop(redo, fault, patch, scenario, variant, calls[:stop])
+        stop_dir = tmp_path / f"stop-{stop}"
+        with subtests.test(stop=stop, call=label):
+            with fresh_recovery(stop_dir) as (redo, fault, patch):
+                check_discard_stop(redo, fault, patch, scenario, variant, calls[:stop])
+            shutil.rmtree(stop_dir)   # only a passed stop: a failure leaves the subtest before this line
 
 
 def check_discard_stop(redo, fault, monkeypatch, scenario, variant, expected_calls):
