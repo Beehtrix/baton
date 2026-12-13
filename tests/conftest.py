@@ -592,7 +592,8 @@ _FULL_CONFIGS = {}
 
 def _full_config(load, home):
     """The parsed FULL file, once per home and installed-layout switch: Config is frozen, so sharing it is safe."""
-    key = (str(home), os.environ.get('BATON_RELEASE', ''))
+    # A removed tmp_path number is reused (retention policy "failed"), so `home` alone can repeat across tests.
+    key = (str(home), os.environ.get('BATON_RELEASE', ''), str(FULL))
     if key not in _FULL_CONFIGS:
         _FULL_CONFIGS[key] = load(FULL, home=home)
     return _FULL_CONFIGS[key]

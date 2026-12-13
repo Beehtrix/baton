@@ -18,3 +18,6 @@ testpaths = ["tests"]
 pythonpath = ["."]
 # In parallel by default; a run that needs one process (--pdb) passes -n 0.
 addopts = "-n auto"
+# Keep only failed tests' tmp_path dirs: a full run otherwise leaves ~480k files in /tmp.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1

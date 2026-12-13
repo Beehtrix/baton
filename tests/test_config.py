@@ -15,6 +15,16 @@ ROOT = Path(__file__).resolve().parents[1]
 TEXT = (ROOT / 'config.example.toml').read_text()
 
 
+def test_full_config_cache_is_keyed_on_the_full_path(tmp_path, monkeypatch):
+    import conftest
+    a, b = tmp_path / 'a.toml', tmp_path / 'b.toml'
+    monkeypatch.setattr(conftest, 'FULL', a)
+    first = conftest._full_config(lambda path, home: path, 'home-cache-key')
+    monkeypatch.setattr(conftest, 'FULL', b)
+    second = conftest._full_config(lambda path, home: path, 'home-cache-key')
+    assert (first, second) == (a, b)
+
+
 def write(tmp_path, text):
     path = tmp_path / 'config.toml'
     path.write_text(text)
