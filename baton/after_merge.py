@@ -17,7 +17,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from . import credentials, md, notify as notifier, vendors
+from . import credentials, md, notify as notifier, review, vendors
 from .common import format_author_marker, parse_role_header, prepend_author_marker, defang_markers
 from .notify import log, notify
 from .pr import body as pr_body, create_issue, gh, missing_requested_labels, view, why
@@ -271,15 +271,18 @@ def _should_not_create(text, bug, *, recorded, bare, open_keys=()):
 
 
 def _posted_bug_numbers(pr):
-    """Issue numbers already named in an owner `FILED_BUGS_MARKER` comment on PR, or None
+    """Issue numbers already named in an owner or App-bot `FILED_BUGS_MARKER` comment on PR, or None
     when comments cannot be read."""
-    data = view(pr, "comments")
-    if data is None:
+    rows = review.read_rows(repo(), "issues", pr, "comments")
+    if rows is None:
         return None
-    owner = session.resolve().owner
+    current = session.resolve()
+    authors = {current.owner}
+    if current.config.github_app:   # the runner's own comments carry the App's login (ADR 0047); only this scan trusts it
+        authors.add(current.config.github_app.bot_login)
     found = set()
-    for comment in data.get("comments", []):
-        if comment.get("author", {}).get("login") != owner:
+    for comment in rows:
+        if (comment.get("user") or {}).get("login") not in authors:
             continue
         body = comment.get("body", "")
         if body.startswith(FILED_BUGS_MARKER):

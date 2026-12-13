@@ -27,7 +27,7 @@ import tempfile
 import time
 import uuid
 
-from . import agents, base_note, baseline, design_findings, dispatch, e2e_gate, hooks as telemetry, md, notify, pick, pr as pr_helpers, pr_contract, prompts, recovery, restart, scratch, tiers, vendors, verify_report
+from . import after_merge, agents, base_note, baseline, design_findings, dispatch, e2e_gate, hooks as telemetry, md, notify, pick, pr as pr_helpers, pr_contract, prompts, recovery, restart, scratch, tiers, vendors, verify_report
 from .common import Deferred, Exhausted, RestoreFailed, changed, child_env, git, git_result, model_suffix, outcome_line, push, valid_model
 
 REPLY_CAP = 60000
@@ -1121,7 +1121,7 @@ class Runner:
             binding = pending["continuation"]
             if pending.get("phase") == "landed":
                 self.checks_written = True
-                return self.finish_checks(pr, binding, resumed=True)
+                return self.finish_checks(pr, binding, resumed=True, file_bugs=True)
             result = self.handoff(pr, reason, title, text, resume=True)
             if result == 1:
                 return 1
@@ -1141,11 +1141,17 @@ class Runner:
         self.checks_written = True
         landed = {**owner_handoff.load_retry(self.env, episode, reason, str(pr)), "phase": "landed"}
         owner_handoff.restore_retry(self.env, episode, reason, str(pr), landed)
-        return self.finish_checks(pr, binding, resumed=not initial)
+        return self.finish_checks(pr, binding, resumed=not initial, file_bugs=True)
 
-    def finish_checks(self, pr, binding, *, resumed):
-        """Continuation after a landed checks refresh (#151)."""
+    def finish_checks(self, pr, binding, *, resumed, file_bugs=False):
+        """Continuation after a landed checks refresh (#151). FILE_BUGS: the refreshed body is on the PR,
+        so its `[bug]` entries are filed now (#982); best effort, retried on a later call."""
         from . import handoff as owner_handoff
+        if file_bugs:
+            try:
+                after_merge.file_pr_bugs(pr, self.env.runtime.issue)
+            except Exception as error:
+                notify.log(f"PR #{pr}: filing side bugs failed: {error}")
         self.adopt_discard(binding)
         if binding["description_rc"]:
             self.description_discarded(pr, binding["fixer"], binding["description_reason"])

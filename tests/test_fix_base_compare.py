@@ -9,11 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from baton import baseline, fix, handoff
+from baton import after_merge, baseline, fix, handoff
+from baton.config import GitHubApp
+from types import SimpleNamespace
 from baton.common import Deferred, PushResult, git
 from test_fix_retries import _retry_then_block_in_verify
 from test_fix import (  # noqa: F401  (fixtures)
-    PR, advised_fix, advance_main, fix_worktree, grok_plan, move_main, run, _flaky_edits,
+    BODY, PR, advised_fix, advance_main, fix_worktree, grok_plan, move_main, run, _flaky_edits,
 )
 
 IDENTITY = ("e2e", "chromium", "e2e/a.spec.ts", "adds a card")
@@ -237,3 +239,123 @@ def test_standalone_verify_and_an_unmarked_fix_make_no_baseline_calls(hooked):
     hooked.agent({"commit": True}, {"commit": True}, {"commit": True})
     hooked.fix()
     assert hooked.compared == [] and len(hooked.checked_bases()) > 1
+
+
+# --- a later round files the base failures it adds, once its body is on the PR (#982) ------------
+
+BOT = "baton[bot]"
+SAVED = ("419", "fix_checks_refresh_failed", str(PR))
+
+
+def filed(run):
+    """Titles of the issues the runner created, in order."""
+    return [c["title"] for c in run.fake_gh.created()]
+
+
+def filing_comments(run):
+    return [c for c in run.comments() if c.startswith(after_merge.FILED_BUGS_MARKER)]
+
+
+def saved_continuation():
+    return handoff.load_retry(fix.session.resolve(), *SAVED)
+
+
+class Crash(BaseException):
+    """Stands in for a runner killed between the landing and the filing."""
+
+
+def test_a_fresh_landing_files_the_new_entry_once_and_the_pr_names_its_number(based):
+    based.verifies(RED)
+    based.agent({"commit": True})
+    assert based.fix()["rc"] == 0
+    assert len(filed(based)) == 1
+    [comment] = filing_comments(based)
+    assert "- #900 " in comment and "e2e/a.spec.ts › adds a card" in comment
+
+
+def test_a_resumed_landing_with_filing_pending_files_the_entry_once(based, monkeypatch):
+    based.verifies(RED)
+    based.agent({"commit": True})
+    real = after_merge.file_pr_bugs
+
+    def crash(*args):
+        raise Crash
+
+    monkeypatch.setattr(fix.after_merge, "file_pr_bugs", crash)
+    with pytest.raises(Crash):
+        based.fix()
+    assert ENTRY in based.body() and filed(based) == []
+    assert saved_continuation()["phase"] == "landed"
+    monkeypatch.setattr(fix.after_merge, "file_pr_bugs", real)
+    assert based.fix()["rc"] == 0
+    assert len(filed(based)) == 1 and len(filing_comments(based)) == 1
+    assert saved_continuation() is None
+
+
+@pytest.mark.parametrize("shape", ["numbered", "legacy"])
+def test_an_entry_already_recorded_is_not_filed_again(based, shape):
+    based.verifies(RED)
+    based.agent({"commit": True}, {"commit": True})
+    assert based.fix()["rc"] == 0 and len(filed(based)) == 1
+    record = after_merge.filed_bugs_path(str(PR))
+    if shape == "legacy":
+        record.write_text("".join(line.split("\t")[0] + "\n" for line in record.read_text().splitlines()))
+    based.fake_gh.set(body=BODY)   # the entry leaves the body; the next round adds it back
+    assert ENTRY not in based.body()
+    assert based.fix()["rc"] == 0 and ENTRY in based.body()
+    assert len(filed(based)) == 1
+
+
+def with_github_app(monkeypatch, app):
+    real = after_merge.session
+
+    def resolve(value=None):
+        current = real.resolve(value)
+        return replace(current, config=replace(current.config, github_app=app))
+
+    monkeypatch.setattr(after_merge, "session", SimpleNamespace(resolve=resolve))
+
+
+def test_a_number_the_bot_already_posted_is_not_posted_again(based, monkeypatch):
+    with_github_app(monkeypatch, GitHubApp(app_id=1, key_file=Path("/k.pem"), bot_login=BOT))
+    based.fake_gh.set(comments=[{"user": {"login": BOT}, "body": f"{after_merge.FILED_BUGS_MARKER}\n- #900 earlier"}])
+    based.verifies(RED)
+    based.agent({"commit": True})
+    assert based.fix()["rc"] == 0
+    assert len(filed(based)) == 1 and filing_comments(based) == []
+
+
+@pytest.mark.parametrize("app", [True, False])
+def test_an_untrusted_or_authorless_marker_comment_does_not_suppress_posting(based, monkeypatch, app):
+    with_github_app(monkeypatch, GitHubApp(app_id=1, key_file=Path("/k.pem"), bot_login=BOT) if app else None)
+    marked = f"{after_merge.FILED_BUGS_MARKER}\n- #900 earlier"
+    rows = [{"user": {"login": "stranger"}, "body": marked}, {"user": None, "body": marked}]
+    if not app:
+        rows.append({"user": {"login": BOT}, "body": marked})
+    based.fake_gh.set(comments=rows)
+    based.verifies(RED)
+    based.agent({"commit": True})
+    assert based.fix()["rc"] == 0
+    assert len(filed(based)) == 1 and len(filing_comments(based)) == 1
+
+
+def test_a_refused_body_write_makes_no_filing_call(based, monkeypatch):
+    calls = []
+    monkeypatch.setattr(fix.after_merge, "file_pr_bugs", lambda *a: calls.append(a))
+    based.fake_gh.set(body="Closes #419\n\n## What changed\nOld.\n\n## Checks to verify\nnone\n", headRefName="cursor/issue-419")
+    based.verifies(RED)
+    based.agent({"file": "## Must fix\n1. adopted\n\n## Checks to verify\nRefs #419\n\nRESULT: fixed\n"})
+    assert based.fix()["rc"] == 0
+    assert "Refs #419" not in based.body() and calls == []
+
+
+def test_a_failed_filing_is_logged_and_the_continuation_still_settles(based, monkeypatch):
+    def boom(*args):
+        raise RuntimeError("gh down")
+
+    monkeypatch.setattr(fix.after_merge, "file_pr_bugs", boom)
+    based.verifies(RED)
+    based.agent({"commit": True})
+    assert based.fix()["rc"] == 0
+    assert any(f"PR #{PR}: filing side bugs failed: gh down" in line for line in based.runner_log())
+    assert saved_continuation() is None
