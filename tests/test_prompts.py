@@ -821,14 +821,40 @@ def test_the_quoted_command_check_lives_in_one_partial():
     assert holders == ["partials/quoted-command-review.md"]
 
 
-# --- #641: writers are told that the reuse rules cover blocks the change writes twice ----------
+# --- #641, #951: writers are told the reuse and duplicate-check rules -------------------------
 
 REUSE_SENTENCE = "including blocks the change itself writes twice"
-REUSE_TEMPLATES = ["dev-prompt.md", *(adapter.FIX_TEMPLATE for adapter in agents.ADAPTERS.values())]
+DUP_REMOVE_RULE = "When the duplicate check fails, remove the clone: call or extend the existing code."
+DUP_MARKER_RULE = (
+    "never spans imports, mock declarations (`jest.mock`, `vi.mock`, `unittest.mock.patch` decorators), "
+    "type declarations or constant fixtures"
+)
+DUP_MOVED_RULE = "When the check flags code the change did not write and only moved"
+DUP_RULES = (DUP_REMOVE_RULE, DUP_MARKER_RULE, DUP_MOVED_RULE)
+REUSE_TEMPLATES = [
+    "dev-prompt.md",
+    "verify-fix-prompt.md",
+    *(adapter.FIX_TEMPLATE for adapter in agents.ADAPTERS.values()),
+]
 
 
 @pytest.mark.parametrize("name", REUSE_TEMPLATES)
 def test_dev_and_fix_templates_render_the_reuse_rules_once(tmp_path, name):
     prompt = render_for(name, "claude", tmp_path)
+    source = (BIN / name).read_text()
     assert prompt.count(REUSE_SENTENCE) == 1 and "{{>" not in prompt
-    assert includes(name, "reuse-rules") and REUSE_SENTENCE not in (BIN / name).read_text()
+    assert includes(name, "reuse-rules") and REUSE_SENTENCE not in source
+    for rule in DUP_RULES:
+        assert prompt.count(rule) == 1
+        assert rule not in source
+    assert "Where those rules forbid markers, add none." in prompt
+    assert "one marker pair per clone, each with its own reason" in prompt
+    assert "Don't wrap moved code." in prompt
+    assert "RESULT: blocked" in prompt
+    assert "verification repair adds no extra reporting" in prompt
+
+
+def test_the_reuse_rules_live_in_one_partial():
+    for snippet in (REUSE_SENTENCE, *DUP_RULES):
+        holders = [p.relative_to(BIN).as_posix() for p in BIN.rglob("*.md") if snippet in p.read_text()]
+        assert holders == ["partials/reuse-rules.md"], snippet
