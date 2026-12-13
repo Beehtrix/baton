@@ -13,6 +13,18 @@ One continuous period of work on an issue or pull request, ending in completion 
 Resuming work after a handoff starts another episode of the same task.
 _Avoid_: Using issue and episode interchangeably
 
+**Handoff**:
+The end of a task episode where baton stops and the owner is asked to act; `ready-for-human`
+marks it, and removing that label resumes the task
+([ADR 0053](docs/adr/0053-ready-for-human-means-a-handoff-and-owner-action-marks-owner-work.md)).
+_Avoid_: Owner action
+
+**Owner action**:
+Work only the owner does, such as a release checklist or a step before the next release; marked
+`owner-action`, never dispatched
+([ADR 0053](docs/adr/0053-ready-for-human-means-a-handoff-and-owner-action-marks-owner-work.md)).
+_Avoid_: Handoff
+
 **Transient failure**:
 A failure caused by the network or a service's edge rather than by the request or the work, such
 as a timeout, a DNS or TLS failure, an HTTP 5xx, or an agent CLI that could not reach its vendor.
