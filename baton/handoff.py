@@ -938,12 +938,22 @@ def _post_reason(env, reason, entry, *, kind, number, why, decision, head=""):
         parts.append(_sanitize(env, advisor.handoff_note(decision)))
     parts.append(f"Next: {_owner_action(env, reason, kind, number)}")
     body = "\n\n".join([f"{marker_line(reason, head)}\n{parts[0]}", *filter(None, parts[1:])])
+    return post_body(env, number, body, kind=kind)
+
+
+def post_body(env, number, body, *, kind="pr", anywhere=False):
+    """Post BODY as the runner's comment on NUMBER and confirm it landed. True when it is up (already
+    the last comment, or with ANYWHERE any comment of the runner's, counts), False when the history
+    could not be read or the post could not be confirmed."""
     history, result = _comment_history(env, number)
     if history is None:
         notify.log(f"#{number}: could not read the comments, so no hand-off comment was posted{pr_helpers.why(result)}")
         return False
     expected = (env.repo.owner, body)
-    if history and _comment_author_body(history[-1]) == expected:
+    if anywhere:
+        if any(_comment_author_body(comment) == expected for comment in history):
+            return True
+    elif history and _comment_author_body(history[-1]) == expected:
         return True
 
     def reconcile():

@@ -1,14 +1,15 @@
 """The conflict fix of a DIRTY implementation PR (#364, ADR 0008): the review step into
 Merger.merge_or_handoff, against a real git worktree and origin, the fake `gh` of conftest and a stub
 for the agent runs."""
+import json
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 
-from baton import agents, session, checkpoint, conflict_fix, dispatch, fix, merge, review, tick, vendors
-from baton.common import Deferred, MAINTENANCE_PREFIX, PushResult
+from baton import agents, session, checkpoint, conflict_fix, dispatch, fix, handoff, merge, review, tick, vendors
+from baton.common import Deferred, Exhausted, MAINTENANCE_PREFIX, PushResult
 from conftest import fake_agent_run, sh
 from test_merge import CLEAN, first_comment_line, PR as MERGE_PR, run  # noqa: F401 (fixture)
 from test_review import DEFERRED, PR as LOOP_PR, REAL_MERGE, loop  # noqa: F401 (fixture)
@@ -706,3 +707,342 @@ def test_a_failed_restore_after_a_push_that_did_not_land_retires_the_publish_rec
     assert len(calls) == 1
     assert not Path(dirty.env["STATE"], f"conflict-publish-{MERGE_PR}").exists()
     assert not dirty.pending.exists()
+
+
+# --- handoff mode (#875, ADR 0048): the upkeep of a PR handed to the owner ---
+
+OWNER = "owner"
+
+
+def as_history(bodies):
+    return [{"user": {"login": OWNER}, "body": body} for body in bodies]
+
+
+@pytest.fixture
+def handed(dirty, monkeypatch):
+    """The conflict fix on a PR handed to the owner at its head, through `conflict_fix.run_handed_off`."""
+    s = dirty
+    s.performed = []
+    real_perform = handoff.perform
+    monkeypatch.setattr(handoff, "perform", lambda *args, **kwargs: (s.performed.append(args[1]), real_perform(*args, **kwargs))[1])
+    s.note = Path(s.env["STATE"], f"conflict-upkeep-note-{MERGE_PR}")
+    s.publish = Path(s.env["STATE"], f"conflict-publish-{MERGE_PR}")
+
+    def merger(head=None, **attrs):
+        merger = s.merger()
+        merger.approved_head = merger.merge_head = head or s.head
+        for name, value in attrs.items():
+            setattr(merger, name, value)
+        return merger
+
+    def go(**attrs):
+        return conflict_fix.run_handed_off(merger(**attrs), s.wt)
+    s.build, s.go = merger, go
+    s.asked = lambda: [c[c.index("--body") + 1] for c in s.gh.calls() if c[:2] == ["pr", "comment"]]
+    s.posted = lambda: [c["body"] for c in s.gh.pr.get("comments", [])]
+    s.marker_of = lambda bodies: handoff.handed_off_marker(as_history(bodies), OWNER)
+    return s
+
+
+def assert_only_an_upkeep_note(s, head):
+    bodies = s.asked()
+    assert len(bodies) == 1 and "baton-verify-failed" not in bodies[0]
+    assert s.marker_of(bodies) == handoff.HandedOff("owner_review_paths", head)
+    assert not s.handoffs and not s.performed
+    assert not any(c[:2] in (["pr", "edit"], ["pr", "merge"]) for c in s.gh.calls())
+
+
+def lands_but_fails(s, monkeypatch):
+    """The first `gh pr comment` lands on GitHub and reports a transient failure, and the comments
+    cannot be read to confirm it. Call `s.reopen_comments()` to make them readable again."""
+    real = conflict_fix.pr_helpers.call
+    seen = []
+    monkeypatch.setattr(conflict_fix.pr_helpers, "sleep", lambda *_: None)
+
+    def call(*args, **kwargs):
+        done = real(*args, **kwargs)
+        if args[:2] == ("pr", "comment") and not seen:
+            seen.append(args)
+            s.gh.fail("comments")
+            return subprocess.CompletedProcess(args, 1, "", "connection reset by peer")
+        return done
+    monkeypatch.setattr(conflict_fix.pr_helpers, "call", call)
+
+    def reopen_comments():
+        """Comments are readable again, and a newer comment from someone else follows the note."""
+        s.gh.fail("comments", False)
+        s.gh.set(comments=[*s.gh.pr.get("comments", []),
+                           {"author": {"login": "someone"}, "body": "A newer comment", "createdAt": "2026-10-27T11:00:00Z"}])
+    s.reopen_comments = reopen_comments
+
+
+def failing_push(monkeypatch):
+    monkeypatch.setattr(conflict_fix, "push", lambda *args, **kwargs: PushResult(False, detail="rejected"))
+
+
+@pytest.mark.parametrize("path, text, fixer", [("b.txt", "main\n", "claude"), ("c.txt", "c\n", "")])
+def test_a_handed_off_clean_fix_pushes_one_merge_and_asks_for_a_review(handed, monkeypatch, path, text, fixer):
+    base = advance_main(handed.repo, path, text)
+    real_push = conflict_fix.push
+
+    def push(*args, **kwargs):
+        assert handed.marker(base).exists()
+        return real_push(*args, **kwargs)
+    monkeypatch.setattr(conflict_fix, "push", push)
+    again = handed.go()
+    pushed = remote_head(handed.repo)
+    assert again == conflict_fix.ReviewAgain(handed.head, pushed, fixer)
+    assert len(handed.agents) == (1 if fixer else 0)
+    assert parents(handed.wt, pushed) == [handed.head, base]
+    assert handed.publish.exists() and not handed.asked() and not handed.performed
+    assert not any(c[:2] in (["pr", "edit"], ["pr", "merge"]) for c in handed.gh.calls())
+
+
+def test_a_handed_off_fix_is_tried_once_per_base_head_and_ignores_the_round_limit(handed):
+    base = advance_main(handed.repo, "b.txt", "main\n")
+    conflict_fix.run(handed.build(review_round=5, round_limit=1), handed.wt)
+    assert reasons(handed) == ["merge_failed"] and "round limit" in handed.handoffs[0][1] and not handed.agents
+    handed.handoffs.clear()
+    comments = len(handed.asked())
+    handed.marker(base).touch()
+    assert handed.go(review_round=5, round_limit=1) is conflict_fix.DECLINED
+    assert not handed.agents and len(handed.asked()) == comments and not handed.handoffs
+    handed.marker(base).unlink()
+    assert isinstance(handed.go(review_round=5, round_limit=1), conflict_fix.ReviewAgain)
+
+
+@pytest.mark.parametrize("failure", ["fixer", "unfinished", "verification", "push"])
+def test_a_failed_handed_off_fix_posts_one_note_at_the_handed_off_head(handed, monkeypatch, failure):
+    base = advance_main(handed.repo, "b.txt", "main\n")
+    if failure == "fixer":
+        handed.fixer(outcome="RESULT: failed cannot keep both")
+    elif failure == "unfinished":
+        handed.fixer(commit=False)
+    elif failure == "verification":
+        handed.verify_rc = 1
+    else:
+        failing_push(monkeypatch)
+    assert handed.go() is conflict_fix.DECLINED
+    assert_only_an_upkeep_note(handed, handed.head)
+    note = handed.asked()[0]
+    assert handed.head in note and base in note
+    if failure == "verification":
+        assert "typecheck failed" in note
+    assert handed.marker(base).exists() and not handed.note.exists() and not handed.publish.exists()
+    assert remote_head(handed.repo) == handed.head
+    assert sh(handed.wt, "git", "rev-parse", "HEAD") == handed.head
+
+
+def test_a_base_head_after_a_declined_attempt_gets_a_new_one(handed):
+    advance_main(handed.repo, "b.txt", "main\n")
+    handed.fixer(outcome="RESULT: failed cannot keep both")
+    assert handed.go() is conflict_fix.DECLINED
+    advance_main(handed.repo, "d.txt", "d\n")
+    handed.fixer()
+    assert isinstance(handed.go(), conflict_fix.ReviewAgain)
+    assert len(handed.agents) == 2 and len(handed.asked()) == 1
+
+
+def test_a_handed_off_conflict_touching_an_owner_path_posts_a_note_without_a_head(handed):
+    base = advance_main(handed.repo, "b.txt", "main\n")
+    handed.env["OWNER_REVIEW_PATHS"] = "b.txt"
+    assert handed.go() is conflict_fix.DECLINED
+    assert_only_an_upkeep_note(handed, "")
+    assert handed.marker(base).exists() and not handed.agents
+
+
+def test_a_handed_off_worktree_fault_posts_a_note_without_a_head(handed):
+    advance_main(handed.repo, "b.txt", "main\n")
+    Path(handed.wt, "a.txt").write_text("dirty\n")
+    assert handed.go() is conflict_fix.DECLINED
+    assert_only_an_upkeep_note(handed, "")
+    assert not handed.agents
+
+
+def test_a_failed_restore_in_handoff_mode_still_hands_off_as_a_restore_failure(handed, monkeypatch):
+    advance_main(handed.repo, "b.txt", "main\n")
+    handed.fixer(outcome="RESULT: failed")
+    break_restore(monkeypatch, "merge", "--abort")
+    assert handed.go() is conflict_fix.DECLINED
+    assert reasons(handed) == ["run_restore_failed"] and len(handed.asked()) == 1
+    assert handed.marker_of(handed.asked()) == handoff.HandedOff("run_restore_failed", "")
+
+
+@pytest.mark.parametrize("wait", ["busy", "exhausted"])
+def test_a_pool_wait_in_handoff_mode_defers_and_a_later_run_fixes(handed, monkeypatch, wait):
+    base = advance_main(handed.repo, "b.txt", "main\n")
+
+    def choose(*args, **kwargs):
+        raise Deferred("pool", "busy") if wait == "busy" else Exhausted("fixer", "none free")
+    with monkeypatch.context() as patch:
+        patch.setattr(merge.pick, "choose", choose)
+        with pytest.raises(Deferred):
+            handed.go()
+    assert not handed.asked() and not handed.marker(base).exists() and not handed.note.exists()
+    assert_worktree_untouched(handed)
+
+
+def assert_worktree_untouched(handed):
+    assert sh(handed.wt, "git", "rev-parse", "HEAD") == handed.head
+    assert sh(handed.wt, "git", "status", "--porcelain") == ""
+    assert isinstance(handed.go(), conflict_fix.ReviewAgain)
+
+
+@pytest.mark.parametrize("read", ["description", "issue"])
+def test_an_unreadable_prompt_input_in_handoff_mode_defers_and_a_later_run_fixes(handed, monkeypatch, read):
+    base = advance_main(handed.repo, "b.txt", "main\n")
+    real = conflict_fix.pr_helpers.gh
+
+    def refused(*args, **kwargs):
+        if args[:2] == ("issue", "view"):
+            return subprocess.CompletedProcess(args, 1, "", "boom")
+        return real(*args, **kwargs)
+    with monkeypatch.context() as patch:
+        if read == "description":
+            patch.setattr(conflict_fix.pr_helpers, "body", lambda *args, **kwargs: None)
+        else:
+            patch.setattr(conflict_fix.pr_helpers, "gh", refused)
+        with pytest.raises(Deferred):
+            handed.go()
+    assert not handed.asked() and not handed.marker(base).exists() and not handed.agents
+    assert_worktree_untouched(handed)
+
+
+@pytest.mark.parametrize("read", ["branches", "fetch", "base-head"])
+def test_a_temporary_read_failure_in_handoff_mode_defers_and_a_later_run_fixes(handed, monkeypatch, read):
+    base = advance_main(handed.repo, "b.txt", "main\n")
+    real_git = conflict_fix.git
+
+    def git(wt, *args):
+        if read == "fetch" and args[:1] == ("fetch",):
+            return None
+        if read == "base-head" and args[:1] == ("rev-parse",) and args[1].startswith("refs/remotes/origin/"):
+            return None
+        return real_git(wt, *args)
+    with monkeypatch.context() as patch:
+        patch.setattr(conflict_fix, "git", git)
+        if read == "branches":
+            patch.setattr(conflict_fix.pr_helpers, "view", lambda *args, **kwargs: None)
+        with pytest.raises(Deferred):
+            handed.go()
+    assert not handed.asked() and not handed.note.exists() and not handed.marker(base).exists()
+    assert not handed.agents and not handed.handoffs
+    assert isinstance(handed.go(), conflict_fix.ReviewAgain)
+
+
+def test_an_unreadable_local_merge_base_is_a_note_without_a_head(handed, monkeypatch):
+    advance_main(handed.repo, "b.txt", "main\n")
+    real = conflict_fix.git
+    monkeypatch.setattr(conflict_fix, "git", lambda wt, *args: None if args[:1] == ("merge-base",) else real(wt, *args))
+    assert handed.go() is conflict_fix.DECLINED
+    assert_only_an_upkeep_note(handed, "")
+
+
+def test_a_note_that_could_not_be_posted_is_posted_once_by_the_next_run(handed):
+    base = advance_main(handed.repo, "b.txt", "main\n")
+    handed.fixer(outcome="RESULT: failed cannot keep both")
+    handed.gh.fail("comment")
+    with pytest.raises(Deferred):
+        handed.go()
+    assert handed.note.exists() and handed.marker(base).exists()
+    handed.gh.fail("comment", False)
+    assert handed.go() is conflict_fix.DECLINED
+    assert len(handed.posted()) == 1 and not handed.note.exists() and len(handed.agents) == 1
+    assert handed.marker_of(handed.posted()) == handoff.HandedOff("owner_review_paths", handed.head)
+
+
+def test_a_push_failure_whose_note_landed_unconfirmed_is_retired_without_a_second_comment(handed, monkeypatch):
+    advance_main(handed.repo, "b.txt", "main\n")
+    failing_push(monkeypatch)
+    lands_but_fails(handed, monkeypatch)
+    with pytest.raises(Deferred):
+        handed.go()
+    assert handed.note.exists() and handed.publish.exists() and len(handed.posted()) == 1
+    handed.reopen_comments()
+    monkeypatch.setattr(conflict_fix, "resume_publish", lambda *args, **kwargs: pytest.fail("replayed the publish"))
+    assert handed.go() is conflict_fix.DECLINED
+    assert len(handed.asked()) == 1 and len(handed.posted()) == 2
+    assert not handed.note.exists() and not handed.publish.exists() and len(handed.agents) == 1
+
+
+def test_a_headless_note_landed_unconfirmed_is_finished_without_a_fixer(handed, monkeypatch):
+    advance_main(handed.repo, "b.txt", "main\n")
+    handed.env["OWNER_REVIEW_PATHS"] = "b.txt"
+    lands_but_fails(handed, monkeypatch)
+    merger = handed.build()
+    with pytest.raises(Deferred):
+        conflict_fix.run_handed_off(merger, handed.wt)
+    assert handed.note.exists()
+    assert handed.marker_of(handed.posted()) == handoff.HandedOff("owner_review_paths", "")
+    handed.reopen_comments()
+    assert conflict_fix.finish_upkeep_note(merger.env, MERGE_PR, handed.head) is conflict_fix.DECLINED
+    assert len(handed.posted()) == 2 and len(handed.asked()) == 1 and not handed.note.exists() and not handed.agents
+    assert conflict_fix.finish_upkeep_note(merger.env, MERGE_PR, handed.head) is None
+
+
+def test_a_note_saved_for_an_old_head_is_dropped_without_reading_the_comments(handed):
+    advance_main(handed.repo, "b.txt", "main\n")
+    handed.fixer(outcome="RESULT: failed")
+    handed.gh.fail("comment")
+    with pytest.raises(Deferred):
+        handed.go()
+    handed.publish.write_text("{}")
+    handed.gh.fail("comments")
+    reads = len(handed.gh.calls())
+    env = handed.build().env
+    assert conflict_fix.finish_upkeep_note(env, MERGE_PR, "b" * 40) is conflict_fix.DECLINED
+    assert len(handed.gh.calls()) == reads and not handed.posted()
+    assert not handed.note.exists() and not handed.publish.exists()
+
+
+def interrupted_publish(s, monkeypatch, *, push_first):
+    base = advance_main(s.repo, "b.txt", "main\n")
+    real_push = conflict_fix.push
+
+    def interrupted(*args, **kwargs):
+        if push_first:
+            real_push(*args, **kwargs)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(conflict_fix, "push", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            s.go()
+    assert s.publish.exists()
+    return base
+
+
+def test_a_saved_publish_that_landed_returns_the_merge_without_a_fixer(handed, monkeypatch):
+    base = interrupted_publish(handed, monkeypatch, push_first=True)
+    pushed = remote_head(handed.repo)
+    real_git = conflict_fix.git
+    with monkeypatch.context() as patch:
+        patch.setattr(conflict_fix, "git", lambda wt, *args: None if args[0] == "ls-remote" else real_git(wt, *args))
+        with pytest.raises(Deferred):
+            handed.go()
+    assert handed.publish.exists()
+    assert handed.go() == conflict_fix.ReviewAgain(handed.head, pushed, "claude")
+    assert parents(handed.wt, pushed) == [handed.head, base]
+    assert handed.publish.exists() and len(handed.agents) == 1 and not handed.asked()
+
+
+def test_a_saved_publish_that_never_landed_posts_the_upkeep_note(handed, monkeypatch):
+    interrupted_publish(handed, monkeypatch, push_first=False)
+    assert handed.go() is conflict_fix.DECLINED
+    assert_only_an_upkeep_note(handed, handed.head)
+    assert not handed.publish.exists() and not handed.note.exists() and len(handed.agents) == 1
+    assert sh(handed.wt, "git", "rev-parse", "HEAD") == handed.head
+
+
+def test_a_saved_publish_whose_restore_fails_is_a_restore_handoff_and_retires_the_record(handed, monkeypatch):
+    interrupted_publish(handed, monkeypatch, push_first=False)
+    break_restore(monkeypatch, "reset", "-q", "--hard")
+    assert handed.go() is conflict_fix.DECLINED
+    assert reasons(handed) == ["run_restore_failed"] and not handed.publish.exists()
+    assert handed.marker_of(handed.asked()) == handoff.HandedOff("run_restore_failed", "")
+
+
+def test_a_saved_publish_of_another_head_is_dropped_and_the_run_goes_on(handed):
+    advance_main(handed.repo)
+    handed.publish.write_text(json.dumps(dict(wt=str(handed.wt), head="a" * 40, base_head="b" * 40,
+                                              branch=BRANCH, merge="c" * 40, fixer="", model="")))
+    assert isinstance(handed.go(), conflict_fix.ReviewAgain)

@@ -7,11 +7,16 @@ import json
 from os import fsdecode, fsencode
 from pathlib import Path
 
-from . import agents, fix, notify, pick, pr as pr_helpers, session, statefile, vendors
+from . import agents, fix, handoff, notify, pick, pr as pr_helpers, session, statefile, vendors
 from .common import Deferred, Exhausted, MAINTENANCE_PREFIX, RestoreFailed, git, push, restore_run
 
 SIDE_CHARS = 12000   # per side of the conflict in the fixer's prompt
 PUBLISH_FAILED = object()   # the publish was handed off; finish the merge checkpoint
+DECLINED = object()   # handoff mode (#875): the upkeep pushed nothing, and told the owner or had nothing to do
+
+
+class LocalRead(ValueError):
+    """A read of the local repository failed, as opposed to a read from GitHub."""
 
 
 @dataclass(frozen=True)
@@ -64,9 +69,50 @@ def publish_state(state, pr):
     return Path(state, f"conflict-publish-{pr}")
 
 
-def resume_publish(merger, wt, approved):
+def note_state(state, pr):
+    return Path(state, f"conflict-upkeep-note-{pr}")
+
+
+def run_handed_off(merger, wt):
+    """The conflict fix for a PR handed to the owner (ADR 0048), at MERGER.merge_head. ReviewAgain when a merge
+    commit is at the remote (its publish record stays for the caller), DECLINED when nothing was pushed and the
+    owner was told or there was nothing to do; Deferred when the run is not finished and must be repeated."""
+    head, publish = merger.merge_head, publish_state(merger.state, merger.pr)
+    if (done := finish_upkeep_note(merger.env, merger.pr, head)) is not None:
+        return done
+    if publish.exists():
+        resumed = resume_publish(merger, wt, head, handed_off=True)
+        if isinstance(resumed, ReviewAgain):
+            return resumed
+        # PUBLISH_FAILED, or a record of another head whose merge can no longer land.
+        publish.unlink(missing_ok=True)
+        if resumed is PUBLISH_FAILED:
+            return DECLINED
+    result = ConflictFix(merger, wt, handed_off=True).run()
+    if result is PUBLISH_FAILED:
+        publish.unlink(missing_ok=True)
+    return result if isinstance(result, ReviewAgain) else DECLINED
+
+
+def finish_upkeep_note(env, pr, current_head):
+    """Continue the saved upkeep note of PR, which needs no worktree: None when none is saved, DECLINED once
+    it is dropped (the PR head moved) or confirmed posted; Deferred while it cannot be confirmed."""
+    state = str(env.dirs.state)
+    path, publish = note_state(state, pr), publish_state(state, pr)
+    try:
+        saved = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if saved["head"] == current_head and not handoff.post_body(env, pr, saved["body"], anywhere=True):
+        raise Deferred("conflict-upkeep", "the upkeep note could not be posted or confirmed")
+    publish.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+    return DECLINED
+
+
+def resume_publish(merger, wt, approved, handed_off=False):
     """Resolve a saved publish before the merge step checks for the old approved head."""
-    attempt = ConflictFix(merger, wt)
+    attempt = ConflictFix(merger, wt, handed_off)
     try:
         saved = json.loads(publish_state(merger.state, attempt.pr).read_text())
     except FileNotFoundError:
@@ -74,6 +120,7 @@ def resume_publish(merger, wt, approved):
     if saved["head"] != approved or saved["wt"] != attempt.wt:
         return None
     attempt.head, attempt.base_head = approved, saved["base_head"]
+    attempt.attempted = True   # the one-attempt marker was written before the push
     merger.merge_head = approved
     attempt.branch, attempt.fixer = saved["branch"], saved["fixer"]
     merge_head = saved["merge"]
@@ -96,7 +143,8 @@ def resume_publish(merger, wt, approved):
 
 
 class ConflictFix:
-    def __init__(self, merger, wt):
+    def __init__(self, merger, wt, handed_off=False):
+        self.handed_off, self.attempted = handed_off, False   # attempted: the one-attempt marker is written
         self.merger, self.wt, self.env = merger, str(wt), merger.env
         self.pr, self.url = str(merger.pr), merger.url
         self.head = merger.merge_head   # the validated head: the approved one GitHub just reported
@@ -106,10 +154,28 @@ class ConflictFix:
     # --- the ways out ---
     def fail(self, why):
         notify.log(f"PR #{self.pr}: conflict fix: {why}")
+        if self.handed_off:   # after an attempt the note keeps the head, so the next base head gets a new one
+            return self.upkeep(why, self.head if self.attempted else "")
         self.merger.handoff("merge_failed", f"PR #{self.pr} merge failed", f"{self.url} Conflict fix: {why}",
                             **self.merger.observation("merge_failed", failure=f"conflict fix: {why}"))
 
+    def upkeep(self, why, marker_head):
+        """Handoff mode: no second handoff; save, post and confirm the one note saying why nothing was pushed."""
+        body = (f"{handoff.marker_line('owner_review_paths', marker_head)}\n"
+                f"Conflict upkeep: nothing was pushed to this PR. {handoff._sanitize(self.env, why)}\n\n"
+                f"Handed-off head `{self.head}`, base head `{self.base_head or 'not read'}`. The PR still waits for you.")
+        statefile.replace(note_state(self.merger.state, self.pr), json.dumps(dict(head=self.head, body=body)))
+        finish_upkeep_note(self.env, self.pr, self.head)
+
+    def wait(self, why):
+        """A temporary read failed: handoff mode repeats the step on a later run, the merge step hands off."""
+        if self.handed_off:
+            raise Deferred("conflict-read", why)
+        return self.fail(why)
+
     def owner(self, what):
+        if self.handed_off:
+            return self.upkeep(what, "")
         # Reserved for the owner: never an advisor decision point (#131, #125).
         self.merger.handoff("owner_review_paths", f"PR #{self.pr} conflicts with its base",
                             f"Conflict fix not pushed: {what}. Ready for you. {self.url}")
@@ -121,6 +187,7 @@ class ConflictFix:
 
     def mark(self):
         """Written once the fix has run and before any push: one fix per (PR head, base head)."""
+        self.attempted = True
         self.marker.touch()
 
     @property
@@ -169,12 +236,12 @@ class ConflictFix:
     # --- the run ---
     def run(self):
         merger, wt = self.merger, self.wt
-        if not 0 < merger.review_round <= merger.round_limit:
+        if not self.handed_off and not 0 < merger.review_round <= merger.round_limit:
             return self.fail("the passing review round is past the round limit")
         data = pr_helpers.view(self.pr, "baseRefName,headRefName") or {}
         self.base, self.branch = data.get("baseRefName") or "", data.get("headRefName") or ""
         if not (self.base and self.branch):
-            return self.fail("the PR's branches could not be read")
+            return self.wait("the PR's branches could not be read")
         if (not self.head or git(wt, "rev-parse", "HEAD") != self.head
                 or git(wt, "symbolic-ref", "--short", "-q", "HEAD") != self.branch):
             return self.fail("the worktree is not on the PR branch at the approved head")
@@ -186,11 +253,13 @@ class ConflictFix:
         if git(wt, "status", "--porcelain") != "":
             return self.fail("the worktree has uncommitted changes")
         if git(wt, "fetch", "-q", "origin", f"+refs/heads/{self.base}:refs/remotes/origin/{self.base}") is None:
-            return self.fail(f"fetching {self.base} failed")
+            return self.wait(f"fetching {self.base} failed")
         self.base_head = git(wt, "rev-parse", f"refs/remotes/origin/{self.base}") or ""
         if not self.base_head:
-            return self.fail(f"the head of {self.base} could not be read")
+            return self.wait(f"the head of {self.base} could not be read")
         if self.marker.exists():
+            if self.handed_off:
+                return None
             return self.fail("this PR head and base head were already conflict-fixed once")
         statefile.replace(self.merge_state, json.dumps(dict(wt=wt, head=self.head, base_head=self.base_head)))
         trusted = True
@@ -236,6 +305,8 @@ class ConflictFix:
         except ValueError as error:
             if check := self.restore():
                 return self.restore_failed(check)
+            if self.handed_off and not isinstance(error, LocalRead):
+                raise Deferred("conflict-read", str(error)) from error
             return self.fail(str(error))
         runner = fix.Runner(self.env, merger.hooks, self.pr, str(merger.review_round))
         try:
@@ -250,6 +321,8 @@ class ConflictFix:
             if isinstance(deferred, Deferred) and (deferred.vendor == "handoff-retry"
                                                    or deferred.reason.startswith(MAINTENANCE_PREFIX)):
                 raise
+            if self.handed_off:
+                raise (deferred if isinstance(deferred, Deferred) else Deferred("pool", deferred.reason)) from None
             return self.fail(f"no fixer can run now: {deferred.reason}")
         self.fixer = fixer
         if not out["outcome"].startswith("RESULT: fixed"):
@@ -277,6 +350,8 @@ class ConflictFix:
                 raise
             return self.abandon(f"verification could not be repaired now: {deferred.reason}")
         if rc != 0:
+            if self.handed_off:   # the one note carries the failure text: no baton-verify-failed comment
+                return self.abandon(f"local CI verification failed:\n\n{failure}")
             runner.verify_failed(self.pr, failure, rounds)
             return self.abandon("local CI verification failed")
         return rounds
@@ -384,7 +459,7 @@ class ConflictFix:
             issue = f"{data.get('title') or ''}\n\n{data.get('body') or ''}"
         fork = git(self.wt, "merge-base", self.head, self.base_head)
         if not fork:
-            raise ValueError("the merge base could not be read")
+            raise LocalRead("the merge base could not be read")
         conflicting = "\n".join(f"- {display_path(name)}" for name in files)
         # Untrusted text last, so a placeholder inside it is never filled.
         return dict(PR=self.pr, GH_REPO=merger.repo, ISSUE=str(merger.issue or "none"), WORKTREE=self.wt,
