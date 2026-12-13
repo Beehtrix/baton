@@ -67,7 +67,7 @@ left as it is and resumes when a slot frees. A PR with no agent branch (such as 
 not open never yield. Within one repository existing work still goes before new issues below `P0`
 ([ADR 0012](docs/adr/0012-supervisor-orders-work-by-priority-across-repositories.md)). The legacy
 timer path still turns per repository. A run by hand on one issue or PR has no `P0` step
-([ADR 0010](docs/adr/0010-priority-labels-order-the-queue-and-p0-preempts.md)).
+([ADR 0055](docs/adr/0055-priority-labels-order-the-queue-and-sub-issues-inherit-them.md)).
 
 When a step ends, the tick can go straight on to the next one, up to `chain_max`.
 

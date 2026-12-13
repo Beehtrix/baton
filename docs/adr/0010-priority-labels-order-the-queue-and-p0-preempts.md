@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: Superseded by ADR-0055
 ---
 
 # Priority labels order the issue queue, and P0 preempts
