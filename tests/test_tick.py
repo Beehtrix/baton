@@ -818,7 +818,7 @@ def test_the_items_come_in_order(ctx, monkeypatch):
         monkeypatch.setattr(t, name, lambda name=name: order.append(name))
     assert t.run() == 0
     assert order == ["pending_openings", "pending_reviews", "pick_review", "pick_fix", "pick_issue"]
-    listings = ctx.gh.ran("issue", "list")
+    listings = [c for c in ctx.gh.ran("issue", "list") if "--label" in c]   # the P0 probes; the label mirror's read has no --label
     assert [("P0" in c) for c in listings] == [True]   # no P0 issue: one probe, nothing more
 
 

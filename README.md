@@ -145,6 +145,7 @@ Create these labels in each watched repository (see the quick start).
 | `ready-for-agent` | configured owner | baton may take this issue, including an external contributor's report |
 | `agent-wip` | baton | baton is working on it; removed when the work ends |
 | `ready-for-human` | baton | the owner must decide or check something; baton leaves it alone |
+| `pr-ready-for-human` | baton | this issue's PR waits for the owner (the PR carries `ready-for-human`); display only, set and cleared by baton each pass, never by hand, and not a hold |
 | `needs-info` | owner | waiting for information; baton skips it |
 | `agent-review` | owner | review an eligible same-repository PR by the owner or configured Grok account |
 | `agent-fix` | owner | the owner left feedback on an agent PR; fix it |
@@ -235,7 +236,7 @@ cp config.example.toml config.toml
 git clone https://github.com/OWNER/NAME ~/baton/repos/OWNER/NAME
 
 # 3. Create the labels in that repository
-for l in ready-for-agent agent-wip ready-for-human needs-info agent-review agent-fix claude-found needs-triage follow-up; do
+for l in ready-for-agent agent-wip ready-for-human pr-ready-for-human needs-info agent-review agent-fix claude-found needs-triage follow-up; do
   gh label create "$l" -R OWNER/NAME 2>/dev/null || true
 done
 

@@ -41,7 +41,7 @@ import sys
 import tempfile
 import time
 
-from . import advisor, after_merge, agents, checkpoint, closing_check, dev, digest, eligibility, fix, fix_interrupt, handoff as owner_handoff, hooks as telemetry, inherit, intake, log_retention, maintenance, merge, names, needs_verify, notify, pick, pr as pr_helpers, pr_commands, pr_contract, review, spec, statefile, tiers, tmp_sweep, vendors
+from . import advisor, after_merge, agents, checkpoint, closing_check, dev, digest, eligibility, fix, fix_interrupt, handoff as owner_handoff, hooks as telemetry, inherit, intake, log_retention, maintenance, merge, names, needs_verify, notify, pick, pr as pr_helpers, pr_commands, pr_mirror, pr_contract, review, spec, statefile, tiers, tmp_sweep, vendors
 from .common import Deferred, RestoreFailed, git
 from .eligibility import open_blockers, priority_of
 
@@ -373,6 +373,7 @@ class Tick:
         owner_handoff.retry_ready_labels(self.env)
         self.file_merged_follow_ups()
         self.observe_verify_queue()   # after the filing above, which can itself fill the queue
+        pr_mirror.reconcile(self.gh_json, self.gh_repo, self.log)   # display only; before any picker can end the pass
         if (self.force_pr and not self.comment_post_pending(self.force_pr)
                 and self.force_pr not in self.fix_push_episodes()
                 and not self.is_agent_branch(self.force_pr)):

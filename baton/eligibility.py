@@ -506,11 +506,16 @@ def list_open_issues(gh_json, repo, fields):
 
 
 def list_open_issue_labels(gh_json, repo):
-    """{number: label names} of every open issue, or None when they cannot be listed."""
+    """{number: label names} of every open issue, or None when they cannot be listed or a row is malformed."""
     listed = list_open_issues(gh_json, repo, "number,labels")
     if listed is None:
         return None
-    return {str(item["number"]): [label["name"] for label in item.get("labels") or []] for item in listed}
+    found = {}
+    for item in listed:
+        if not isinstance(item, dict) or type(item.get("number")) is not int or not isinstance(item.get("labels"), list):
+            return None
+        found[str(item["number"])] = [label["name"] for label in item["labels"] if isinstance(label, dict) and "name" in label]
+    return found
 
 
 def in_flight_items(gh_json, repo, state: Path, prs):

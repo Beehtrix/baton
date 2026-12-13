@@ -124,6 +124,21 @@ def test_eligible_candidates_respect_the_cap_but_not_for_p0(tmp_path):
     assert [(c.number, c.priority) for c in candidates] == [(11, 0)]
 
 
+def test_an_issue_labelled_only_pr_ready_for_human_is_as_eligible_as_without_it(tmp_path):
+    """The mirror label is display only (#971): it is no hold label and nothing reads it."""
+    assert "pr-ready-for-human" not in eligibility.HOLD_LABELS
+    state = tmp_path / "state"
+    state.mkdir()
+    gh = FakeGH()
+    gh.answers["issue list"] = lambda args: (
+        [issue(7, ("ready-for-agent", "pr-ready-for-human"))] if "ready-for-agent" in args else [])
+    gh.answers["pr list"] = []
+    gh.answers["api repos/acme/app/issues/7/events?per_page=100"] = [[
+        {"event": "labeled", "id": 1, "label": {"name": "ready-for-agent"}, "actor": {"login": "alice"}}]]
+    candidates, _ = eligibility.eligible_candidates(gh, "acme/app", state, owner="alice", cap=3)
+    assert [c.number for c in candidates] == [7]
+
+
 def test_eligible_candidates_skip_open_agent_prs_and_pending_specs(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
