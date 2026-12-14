@@ -559,17 +559,30 @@ def task_trace_id(pipeline_id):
     return uuid.UUID(pipeline_id).hex
 
 
+def under_logs(path, logs):
+    """The resolved path when it lies strictly inside the resolved logs directory, else None: the
+    only files the collector reads while a run is live."""
+    if logs is None or not isinstance(path, str) or not path:
+        return None
+    try:
+        resolved, root = Path(path).resolve(), Path(logs).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if resolved != root and resolved.is_relative_to(root) else None
+
+
 class Ledger:
-    def __init__(self, state):
+    def __init__(self, state, logs=None):
         self.state = Path(state)
         self.root = self.state / 'telemetry'
+        self.logs = logs
 
     def path(self, run_id):
         # Never accept a filename from CLI or agent output.
         return self.root / 'runs' / (str(uuid.UUID(run_id)) + '.json')
 
     def begin(self, vendor, role, pid, minutes, issue=0, pr=0, round_=0, *, repo, requested_model='', tier='',
-              requested_effort='', retry='', tier_source='', tier_advised='', tier_floored='', route=''):
+              requested_effort='', retry='', tier_source='', tier_advised='', tier_floored='', route='', log=''):
         if vendor not in agents.CATALOG or role not in ROLES or not 1 <= minutes <= 1440:
             raise ValueError('invalid bounded run metadata')
         declared = _declared_from_runner_config()
@@ -600,6 +613,8 @@ class Ledger:
             record['requested_effort'] = requested_effort
         if retry == 'denied':
             record['retry'] = retry
+        if log and (resolved := under_logs(log, self.logs)):
+            record['log'] = str(resolved)    # a rejected path leaves the run open without one
         if task:
             record['pipeline_id'] = task['pipeline_id']
         record.update(fingerprints(Path(__file__).parent))
@@ -1139,6 +1154,95 @@ def contribution_metrics(state, emit, now, declared=VENDORS):
         emit(name, value, labels)
 
 
+def token_value(value):
+    return type(value) is int and 0 <= value <= 10**12
+
+
+def load_tokens(path):
+    """The saved token counter state, or None when the file is missing or malformed."""
+    try:
+        saved = json.loads(Path(path).read_text())
+        ok = (isinstance(saved, dict) and isinstance(saved['baseline'], (int, float))
+              and not isinstance(saved['baseline'], bool)
+              and all(isinstance(saved[key], dict) for key in ('totals', 'mismatch', 'live'))
+              and isinstance(saved['retired'], list) and all(isinstance(i, str) for i in saved['retired'])
+              and all(isinstance(v, dict) and all(token_value(n) for n in v.values())
+                      for key in ('totals', 'live') for v in saved[key].values())
+              and all(token_value(v) for v in saved['mismatch'].values()))
+    except (OSError, ValueError, KeyError):
+        return None
+    return saved if ok else None
+
+
+def emit_tokens(saved, declared, emit):
+    for agent in sorted(set(saved['totals']) | set(saved['mismatch']) | set(declared)):
+        for field in TOKEN_FIELDS:
+            emit('tokens_total', saved['totals'].get(agent, {}).get(field[:-7], 0), label(agent=agent, type=field[:-7]))
+        emit('tokens_reconcile_mismatch_total', saved['mismatch'].get(agent, 0), label(agent=agent))
+
+
+def live_sample(record, logs):
+    """The vendor hook's usage over the run's stored log (re-checked under LOGS), or None."""
+    hook = getattr(agents.ADAPTERS.get(record['agent']), 'usage_so_far', None)
+    log = under_logs(record.get('log'), logs) if hook else None
+    return hook(str(log), record) if log else None
+
+
+def final_usage(record, logs):
+    """What a finished run is reconciled against: this invocation's own usage. A vendor with the live
+    hook and a stored log reads the complete log (the record's result is cumulative for a resumed
+    conversation); every other run uses the validated fields usage() wrote to the record."""
+    if getattr(agents.ADAPTERS.get(record['agent']), 'usage_so_far', None) and record.get('log'):
+        return live_sample(record, logs)
+    return {f: record[f] for f in TOKEN_FIELDS if token_value(record.get(f))}
+
+
+def token_metrics(records, logs, state, emit, now, declared=()):
+    """Monotonic per-agent token counters (#992): live from vendor logs while a run is running, reconciled
+    once when it ends. A failed ledger read changes and writes nothing."""
+    path = Path(state) / 'telemetry' / 'tokens.json'
+    saved = load_tokens(path)
+    if records is not None and logs is not None:
+        if saved is None:
+            saved = dict(baseline=now, totals={}, mismatch={}, live={}, retired=[])   # a counter reset
+        else:
+            for run in records:
+                count_run(saved, run, logs)
+            ids = {run['run_id'] for run in records}
+            saved['retired'] = [i for i in saved['retired'] if i in ids]
+            saved['live'] = {i: v for i, v in saved['live'].items() if i in ids}
+        atomic(path, json.dumps(saved, sort_keys=True))
+    if saved is not None:
+        emit_tokens(saved, declared, emit)
+
+
+def count_run(saved, record, logs):
+    """Fold one ledger record into SAVED: a running run's log growth, or a finished run's reconciliation."""
+    run_id, agent = record['run_id'], record['agent']
+    if record['started'] < saved['baseline'] or run_id in saved['retired']:
+        return
+    totals = saved['totals'].setdefault(agent, {})
+    live = saved['live'].get(run_id, {})
+    if record['status'] == 'running':
+        usage = {f: v for f, v in (live_sample(record, logs) or {}).items() if f in TOKEN_FIELDS and token_value(v)}
+        mismatch = False
+    else:
+        usage = {f: v for f, v in (final_usage(record, logs) or {}).items() if f in TOKEN_FIELDS and token_value(v)}
+        mismatch = any(v < live.get(f, 0) for f, v in usage.items())
+    for field, value in usage.items():
+        new = max(live.get(field, 0), value)
+        totals[field[:-7]] = totals.get(field[:-7], 0) + new - live.get(field, 0)
+        live[field] = new
+    if record['status'] == 'running':
+        if usage:
+            saved['live'][run_id] = live
+        return
+    if mismatch:
+        saved['mismatch'][agent] = saved['mismatch'].get(agent, 0) + 1
+    saved['live'].pop(run_id, None)
+    saved['retired'].append(run_id)
+
+
 def collect(ledger, config, output):
     now = time.time()
     metrics = []
@@ -1229,6 +1333,7 @@ def collect(ledger, config, output):
     emit('retrospective_observed_at_seconds', now if math.isfinite(retrospective) else math.nan)
     records = attempt(ledger.reconcile, None)
     activity_metrics(records, emit, now, ledger.state, declared)
+    attempt(lambda: token_metrics(records, cfg_obj.paths.logs if cfg_obj else None, ledger.state, emit, now, declared), None)
     running = [r for r in (records or []) if r['status'] == 'running']
     emit('running', len(running) if records is not None else math.nan)
     emit('execution_healthy', int(held == 1 and any(health(r) == 'running' for r in running)) if records is not None and not math.isnan(held) else math.nan)
@@ -1283,6 +1388,7 @@ def main():
     for flag in ('--tier-source', '--tier-advised', '--tier-floored', '--route'):
         begin.add_argument(flag, default='')
     begin.add_argument('--retry', default='', choices=('', 'denied'))
+    begin.add_argument('--log', default='')
     attempt = sub.add_parser('attempt')
     attempt.add_argument('pipeline')
     attempt.add_argument('attempt_id')
@@ -1331,12 +1437,15 @@ def main():
     if args.action == 'begin':
         if args.runner_config is None:
             parser.error('begin requires --runner-config')
+        if args.log:
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                ledger.logs = _runner_config(args.runner_config).paths.logs
         try:
             record = ledger.begin(args.vendor, args.role, args.pid, args.minutes, args.issue, args.pr, args.round,
                                   repo=args.repo, requested_model=args.requested_model, tier=args.tier,
                                   requested_effort=args.requested_effort,
                                   retry=args.retry, tier_source=args.tier_source, tier_advised=args.tier_advised,
-                                  tier_floored=args.tier_floored, route=args.route)
+                                  tier_floored=args.tier_floored, route=args.route, log=args.log)
         except ValueError as error:
             parser.error(str(error))
         print(record['run_id'], record['trace_id'], record['span_id'], record.get('pipeline_id', ''))

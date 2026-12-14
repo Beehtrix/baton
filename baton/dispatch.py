@@ -300,7 +300,7 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
         run = hooks.begin(vendor, role, run_minutes, requested_model=model, tier=tier,
                           requested_effort=run_options.get("effort", ""), retry=retry,
                           tier_source=chosen.source, tier_advised=chosen.advised,
-                          tier_floored=chosen.floored, route=route)
+                          tier_floored=chosen.floored, route=route, log=str(run_log))
         child_overrides = hooks.child_env(vendor, role, run)
         child_overrides.update(adapter.run_env(role, run))
         child_overrides.update(secret_overrides(env, role))

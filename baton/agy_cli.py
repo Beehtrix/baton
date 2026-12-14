@@ -73,7 +73,8 @@ KINDS = ("RESULT", "SPEC", "REVIEW")
 USAGE_EVENT = "result"
 USAGE_EVENT_KEY = "event"
 USAGE_FIELDS = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_read_tokens",
-                "cache_write_tokens": "cache_write_tokens", "output_tokens": "output_tokens"}
+                "cache_write_tokens": "cache_write_tokens", "output_tokens": "output_tokens",
+                "reasoning_tokens": "thinking_tokens"}
 USAGE_CACHE_IN_INPUT = False
 SPEC_STAGE = "spec-reply"
 SPEC_SAME_VENDOR = "known-distinct-model"
@@ -346,12 +347,40 @@ def init_model(row):
     return model if isinstance(model, str) and model else ""
 
 
+def _snake_keys(raw):
+    return {re.sub(r"(?<!^)(?=[A-Z])", "_", str(key)).lower(): value for key, value in raw.items()}
+
+
 def usage_of(row):
     """The result's usage with snake_case token names, whatever case the CLI spells them in."""
     raw = (row.get("result") or {}).get("usage")
-    if not isinstance(raw, dict):
+    return _snake_keys(raw) if isinstance(raw, dict) else None
+
+
+def usage_so_far(log, run):
+    """This invocation's cumulative usage in baton's field names, summed over the usage-bearing
+    `step_update` events of its log (per-step increments; `result.usage` is the whole conversation's
+    and is not read). None when the log is missing or no step carries usage."""
+    total = {}
+    try:
+        with open(log) as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                step = row.get("step_update") if isinstance(row, dict) and row.get("event") == "step_update" else None
+                raw = step.get("usage") if isinstance(step, dict) else None
+                if not isinstance(raw, dict):
+                    continue
+                raw = _snake_keys(raw)
+                for field, source in USAGE_FIELDS.items():
+                    value = raw.get(source)
+                    if type(value) is int and 0 <= value <= 10**12:
+                        total[field] = total.get(field, 0) + value
+    except OSError:
         return None
-    return {re.sub(r"(?<!^)(?=[A-Z])", "_", str(key)).lower(): value for key, value in raw.items()}
+    return {field: min(value, 10**12) for field, value in total.items()} or None
 
 
 def usage(result):

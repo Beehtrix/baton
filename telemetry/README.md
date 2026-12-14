@@ -298,6 +298,19 @@ out. The counter keeps its own boundary in `$STATE/telemetry/active-seconds.json
 - a failed read emits no sample and does not advance the boundary;
 - a corrupt file restarts the counter at zero, which `rate()` treats as a reset.
 
+`baton_tokens_total{agent,type}` counts tokens per agent and type (`input`,
+`cache_read`, `output`, `reasoning`, and so on). A running run's usage is read live
+from its vendor log (Antigravity first) and a finished run is reconciled once
+against its final usage. `baton_tokens_reconcile_mismatch_total{agent}` counts runs
+whose final usage came out lower than what was already counted. State is in
+`$STATE/telemetry/tokens.json`:
+- a first observation, a missing or corrupt file sets a new baseline and counts
+  nothing; only runs started at or after the baseline count, so `rate()` sees a reset;
+- a failed ledger read or an unreadable runner config changes and writes nothing,
+  and the stored totals are emitted again;
+- a lower final value subtracts nothing; the run adds one mismatch instead;
+- a resumed Antigravity run counts only its own log, not the cumulative result.
+
 **What it covers:** "Running" includes waiting for tools or the network. CLI runs
 started outside the runner aren't counted.
 

@@ -71,11 +71,12 @@ class Telemetry:
 
     # --- hooks ---
     def begin(self, vendor, role, minutes, requested_model="", tier="", retry="", requested_effort="",
-              tier_source="", tier_advised="", tier_floored="", route=""):
-        """Open a run record owned by this process; None when disabled or refused."""
+              tier_source="", tier_advised="", tier_floored="", route="", log=""):
+        """Open a run record owned by this process; None when disabled or refused. A `log` path lets
+        the collector read the run's usage while it runs."""
         if not self.enabled:
             return None
-        extra = ("--retry", retry) if retry else ()
+        extra = (("--retry", retry) if retry else ()) + (("--log", str(log)) if log else ())
         out = self._call("begin", vendor, role, os.getpid(), minutes, self.issue, self.pr, self.round,
                          "--requested-model", requested_model, "--tier", tier,
                          "--requested-effort", requested_effort,
