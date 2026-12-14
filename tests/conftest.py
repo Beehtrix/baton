@@ -319,12 +319,16 @@ elif args[:2] == ["issue", "list"]:
     if "--label" in args:
         want = args[args.index("--label") + 1]
         issues = [t for t in issues if want in (t.get("labels") or [])]
-    print(json.dumps([{k: v for k, v in t.items() if k != "unindexed"} for t in issues
+    named = lambda labels: [{"name": x} if isinstance(x, str) else x for x in labels]   # gh lists labels as objects
+    print(json.dumps([{k: named(v) if k == "labels" else v for k, v in t.items() if k != "unindexed"} for t in issues
                       if not ("--search" in args and t.get("unindexed"))]))
 elif args[:2] == ["issue", "view"] and "--jq" in args:
     print(pr.get("issues", {}).get(args[2], {}).get(args[args.index("--jq") + 1].lstrip("."), ""))
 elif args[:2] == ["issue", "view"] and "title" in args[args.index("--json") + 1]:
     print(json.dumps(pr.get("issues", {}).get(args[2], {})))
+elif args[:2] == ["issue", "view"] and fails("issue-view"):
+    print("gh: HTTP 500", file=sys.stderr)
+    sys.exit(1)
 elif args[:2] == ["issue", "view"] and fails("issue-body") and args[args.index("--json") + 1] == "body":
     print("gh: HTTP 500", file=sys.stderr)
     sys.exit(1)
@@ -334,6 +338,8 @@ elif args[:2] == ["issue", "view"]:
         data["state"] = pr.get("issues", {}).get(args[2], {}).get("state", "OPEN")
     if "body" in args[args.index("--json") + 1].split(","):
         data["body"] = pr.get("issues", {}).get(args[2], {}).get("body", "")
+    if "comments" in args[args.index("--json") + 1].split(","):
+        data["comments"] = pr.get("issues", {}).get(args[2], {}).get("comments", [])
     print(json.dumps(data))
 elif args[:2] == ["issue", "comment"]:
     if fails("issue-comment"):

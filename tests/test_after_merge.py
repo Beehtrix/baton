@@ -277,9 +277,9 @@ def test_linear_failure_falls_back_to_github(gh, linear, tmp_path):
     after_merge.owner_actions(5, "")
     [issue] = gh.created()
     assert issue["label"] == "ready-for-human"
-    assert issue["title"] == "Before the next release: owner actions from #5"
-    assert issue["body"] == ("Filing these in Linear failed, so they are here instead (principle P-3). "
-                             "From PR #5.\n\n- FAIL one — detail\n")
+    assert issue["title"] == "Before the next release: owner actions"
+    assert issue["body"] == ("Filing these in Linear failed, so they are here instead (principle P-3).\n\n"
+                             "### From PR #5\n\n- FAIL one — detail\n")
     assert Path(tmp_path, "state", "owner-actions-issue-none-5").read_text() == "fail one\nworks\n"
     assert "PR #5: owner actions (Linear failed) | https://github.com/owner/app/issues/900" in log_lines(tmp_path)
 
@@ -288,7 +288,123 @@ def test_prose_owner_actions_are_handed_over_whole(gh, linear):
     gh.set(body="## Before release\nRotate the webhook secret on the host.")
     after_merge.owner_actions(5, "7")
     assert linear == []
-    assert gh.created()[0]["body"].endswith("From PR #5 (issue #7).\n\nRotate the webhook secret on the host.")
+    assert gh.created()[0]["body"].endswith("### From PR #5 (issue #7)\n\nRotate the webhook secret on the host.")
+
+
+LIST_TITLE = "Before the next release: owner actions"
+
+
+def open_list(gh, *rows, **bodies):
+    """Open issues ROWS as (number, title, label); BODIES maps "<number>" to {"body", "comments"}."""
+    gh.set(open_issues=[{"number": n, "title": t, "labels": [label]} for n, t, label in rows], issues=bodies)
+
+
+def gh_calls(gh, *words):
+    return [c for c in gh.calls() if c[:2] == list(words)]
+
+
+def test_owner_actions_are_appended_to_the_open_list_as_one_comment(gh, linear, tmp_path):
+    open_list(gh, (30, LIST_TITLE + " from #9", "ready-for-human"), (41, LIST_TITLE, "owner-action"),
+              (44, "Unrelated", "ready-for-human"), (45, LIST_TITLE, "needs-info"),
+              **{"41": {"body": "- [ ] FAIL Old item — x", "comments": []}})
+    gh.set(body="## Before release\n- FAIL one — detail\n- FAIL Two")
+    after_merge.owner_actions(5, "7")
+    assert gh.created() == []
+    [comment] = gh_calls(gh, "issue", "comment")
+    assert comment[2:4] == ["41", "-R"]
+    assert comment[comment.index("--body") + 1] == (
+        "<!-- baton-owner-actions pr=5 -->\n### From PR #5 (issue #7)\n\n- FAIL one — detail\n- FAIL Two\n")
+    assert "PR #5: owner actions appended to #41" in " ".join(log_lines(tmp_path))
+
+
+def test_a_pr_without_an_issue_gets_a_bare_heading(gh, linear):
+    open_list(gh, (41, LIST_TITLE, "ready-for-human"), **{"41": {"body": "", "comments": []}})
+    gh.set(body="## Before release\n- FAIL One")
+    after_merge.owner_actions(5, "")
+    [comment] = gh_calls(gh, "issue", "comment")
+    assert "\n### From PR #5\n\n- FAIL One\n" in comment[comment.index("--body") + 1]
+
+
+def test_the_lookup_searches_open_issues_by_title(gh, linear):
+    gh.set(body="## Before release\n- FAIL One")
+    after_merge.owner_actions(5, "")
+    [lookup] = [c for c in gh_calls(gh, "issue", "list")]
+    assert lookup[lookup.index("--search") + 1] == f'"{LIST_TITLE}" in:title'
+    assert lookup[lookup.index("--json") + 1] == "number,title,labels"
+    assert lookup[lookup.index("--state") + 1] == "open" and lookup[lookup.index("--limit") + 1] == "50"
+
+
+def test_repeats_across_prs_are_not_posted_again(gh, linear):
+    open_list(gh, (41, LIST_TITLE, "ready-for-human"), **{"41": {
+        "body": "- [ ] FAIL Rotate the key — on the host",
+        "comments": [{"body": "<!-- baton-owner-actions pr=3 -->\n### From PR #3\n\n- FAIL Set the DNS record — now\n"}]}})
+    gh.set(body="## Before release\n- FAIL rotate the key. — again\n- FAIL Set the DNS record\n- FAIL New thing — fresh")
+    after_merge.owner_actions(5, "7")
+    [comment] = gh_calls(gh, "issue", "comment")
+    assert comment[comment.index("--body") + 1].endswith("### From PR #5 (issue #7)\n\n- FAIL New thing — fresh\n")
+
+
+def test_all_repeats_post_nothing(gh, linear, tmp_path):
+    open_list(gh, (41, LIST_TITLE, "ready-for-human"), **{"41": {"body": "- [ ] FAIL Rotate the key — x", "comments": []}})
+    gh.set(body="## Before release\n- FAIL Rotate the key — again")
+    after_merge.owner_actions(5, "7")
+    assert gh_calls(gh, "issue", "comment") == [] and gh.created() == []
+    assert "PR #5: owner actions already in #41" in log_lines(tmp_path)
+    assert Path(tmp_path, "state", "owner-actions-pr-5").exists()
+
+
+def test_prose_is_never_dropped_as_a_repeat(gh, linear):
+    open_list(gh, (41, LIST_TITLE, "ready-for-human"), **{"41": {"body": "Rotate the key.", "comments": []}})
+    gh.set(body="## Before release\nRotate the key.")
+    after_merge.owner_actions(5, "7")
+    [comment] = gh_calls(gh, "issue", "comment")
+    assert comment[comment.index("--body") + 1].endswith("### From PR #5 (issue #7)\n\nRotate the key.")
+
+
+def test_without_an_open_list_a_new_one_is_filed(gh, linear):
+    open_list(gh, (44, "Unrelated", "ready-for-human"))
+    gh.set(body="## Before release\n- FAIL One")
+    after_merge.owner_actions(5, "7")
+    [issue] = gh.created()
+    assert issue["title"] == LIST_TITLE and issue["labels"] == ["ready-for-human"]
+    assert issue["body"].endswith("### From PR #5 (issue #7)\n\n- FAIL One\n")
+    assert gh_calls(gh, "issue", "comment") == []
+
+
+@pytest.mark.parametrize("failing, reason", [
+    ("issue-list", "listing open lists failed (gh: gh: bad request (HTTP 400))"),
+    ("issue-view", "reading #41 failed (gh: gh: HTTP 500)"),
+    ("issue-comment", "commenting on #41 failed (gh: HTTP 403: forbidden)"),
+])
+def test_a_failed_append_files_a_new_list(gh, linear, tmp_path, failing, reason):
+    open_list(gh, (41, LIST_TITLE, "ready-for-human"), **{"41": {"body": "", "comments": []}})
+    gh.set(body="## Before release\n- FAIL One — detail")
+    gh.fail(failing)
+    gh.stderr("issue-comment", "HTTP 403: forbidden\n")
+    after_merge.owner_actions(5, "7")
+    [issue] = gh.created()
+    assert issue["title"] == LIST_TITLE and issue["body"].endswith("### From PR #5 (issue #7)\n\n- FAIL One — detail\n")
+    assert f"PR #5: appending owner actions to the open list failed: {reason}" in log_lines(tmp_path)
+    assert Path(tmp_path, "state", "owner-actions-pr-5").exists()
+
+
+def test_an_unreadable_lookup_files_a_new_list(gh, linear, tmp_path, monkeypatch):
+    gh.set(body="## Before release\n- FAIL One")
+    real = after_merge.gh
+    monkeypatch.setattr(after_merge, "gh", lambda *a, **k: (
+        type("R", (), {"returncode": 0, "stdout": "not json", "stderr": ""})()
+        if a[:2] == ("issue", "list") else real(*a, **k)))
+    after_merge.owner_actions(5, "")
+    assert len(gh.created()) == 1
+    assert ("PR #5: appending owner actions to the open list failed: the list of open lists is not readable"
+            in log_lines(tmp_path))
+
+
+def test_the_linear_path_does_not_touch_the_list(gh, linear):
+    open_list(gh, (41, LIST_TITLE, "ready-for-human"))
+    gh.set(body="## Before release\n- Works")
+    after_merge.owner_actions(5, "7")
+    assert gh_calls(gh, "issue", "list") == [] and gh_calls(gh, "issue", "comment") == [] and gh.created() == []
 
 
 def test_linear_create_without_a_key(gh, monkeypatch, tmp_path):

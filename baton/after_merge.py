@@ -561,6 +561,69 @@ def linear_create(title, description):
     return None
 
 
+OWNER_LIST_TITLE = "Before the next release: owner actions"
+OWNER_LIST_LABELS = ("ready-for-human", "owner-action")   # both, so the match survives the label switch (ADR 0053)
+
+
+def _item_title(text):
+    """An owner-action item's title: its first line up to ` — `."""
+    return text.split("\n", 1)[0].split(" — ", 1)[0]
+
+
+def _open_owner_list(pr):
+    """(number, body and comment texts) of the open owner-actions list with the highest number;
+    (None, None) with the reason in runner.log when the lookup or the read fails; (None, []) when
+    no list is open."""
+    def unreadable(reason):
+        log(f"PR #{pr}: appending owner actions to the open list failed: {reason}")
+        return None, None
+
+    listed = gh("issue", "list", "-R", repo(), "--state", "open", "--search", f'"{OWNER_LIST_TITLE}" in:title',
+                "--limit", "50", "--json", "number,title,labels")
+    if listed.returncode != 0:
+        return unreadable(f"listing open lists failed{why(listed)}")
+    try:
+        rows = json.loads(listed.stdout)
+        numbers = [row["number"] for row in rows
+                   if row["title"].startswith(OWNER_LIST_TITLE)
+                   and any(label["name"] in OWNER_LIST_LABELS for label in row["labels"])]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return unreadable("the list of open lists is not readable")
+    if not numbers:
+        return None, []
+    number = max(numbers)
+    read = gh("issue", "view", str(number), "-R", repo(), "--json", "body,comments")
+    if read.returncode != 0:
+        return unreadable(f"reading #{number} failed{why(read)}")
+    try:
+        data = json.loads(read.stdout)
+        return number, [data["body"] or ""] + [comment["body"] or "" for comment in data["comments"]]
+    except (ValueError, TypeError, KeyError):
+        return unreadable(f"#{number} is not readable")
+
+
+def _append_owner_actions(pr, src, items, prose):
+    """Post ITEMS (or the PROSE section, never dropped) as one comment on the open list, skipping items
+    the list already holds. True when posted or nothing was left to post; False, with the reason in
+    runner.log, when the caller must file a new list."""
+    number, texts = _open_owner_list(pr)
+    if number is None:
+        return False
+    held = {md.bug_key(_item_title(text)) for part in texts for _, text in md.items(part)}
+    items = [text for text in items if md.bug_key(_item_title(text)) not in held]
+    if not items and not prose:
+        log(f"PR #{pr}: owner actions already in #{number}")
+        return True
+    body = (f"<!-- baton-owner-actions pr={pr} -->\n### From {src}\n\n"
+            + (prose or "".join(f"- {text}\n" for text in items)))
+    posted = gh("issue", "comment", str(number), "-R", repo(), "--body", body)
+    if posted.returncode != 0:
+        log(f"PR #{pr}: appending owner actions to the open list failed: commenting on #{number} failed{why(posted)}")
+        return False
+    notify(f"PR #{pr}: owner actions appended to #{number}", posted.stdout.strip())
+    return True
+
+
 def owner_actions(pr, issue):
     """Each "## Before release" item becomes a Linear task, once per issue: every partial
     slice of an issue repeats the issue's list. Without [linear], or if Linear fails, a
@@ -578,9 +641,10 @@ def owner_actions(pr, issue):
         return
     keys = set(filed.read_text().splitlines()) if filed.exists() else set()
     links = failed = ""
+    failed_items = []
     entries = md.items(actions)
     for _, text in entries:
-        title = text.split("\n", 1)[0].split(" — ", 1)[0]
+        title = _item_title(text)
         key = md.bug_key(title)
         if key in keys:
             continue
@@ -593,6 +657,7 @@ def owner_actions(pr, issue):
             links += f"- [{title}]({url})\n"
         else:
             failed += f"- {text}\n"
+            failed_items.append(text)
     if not entries:
         failed = actions.rstrip("\n")   # prose rather than a list: hand it over whole
     if links:
@@ -600,11 +665,11 @@ def owner_actions(pr, issue):
               f"<!-- baton-owner-actions -->\nBefore the next release (Linear):\n{links}").returncode != 0:
             log(f"PR #{pr}: commenting the Linear links failed")
         notify(f"PR #{pr}: owner actions in Linear", links)
-    if failed:
+    if failed and not _append_owner_actions(pr, src, failed_items, "" if entries else failed):
         body = (f"{'Filing these in Linear failed' if use_linear else 'Linear is not configured'}, "
-                f"so they are here instead (principle P-3). From {src}.\n\n{failed}")
+                f"so they are here instead (principle P-3).\n\n### From {src}\n\n{failed}")
         created, applied = create_issue(
-            repo(), title=f"Before the next release: owner actions from #{pr}",
+            repo(), title=OWNER_LIST_TITLE,
             labels=("ready-for-human",), body=body, allow_unlabelled=True, context=f"PR #{pr}: owner actions")
         if created.returncode != 0:
             log(f"PR #{pr}: owner actions lost, Linear and GitHub both failed{why(created)}: {failed}")
