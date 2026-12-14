@@ -359,6 +359,74 @@ def test_grok_busy_error_with_an_explicit_failure_verdict_is_a_failure(env):
     assert env.run("grok", "review").status == "failure"
 
 
+GROK_INIT = {"type": "system", "subtype": "init", "model": "grok-4.7"}
+TRANSPORT_DIAGNOSTICS = {
+    "refused (event)": {"type": "error", "error": {"message": "connect ECONNREFUSED api.x.ai:443", "code": "ECONNREFUSED"}},
+    "dns (event)": {"type": "error", "error": {"message": "getaddrinfo ENOTFOUND api.x.ai"}},
+    "tls (event)": {"error": {"type": "tls_error", "message": "TLS handshake failed: certificate verify failed"}},
+    "timeout (event)": {"type": "error", "message": "request timed out after 30s"},
+    "503 (event)": {"type": "error", "error": {"status": 503, "code": "service_unavailable", "message": "Service Unavailable"}},
+    "refused (raw)": "Error: connect ECONNREFUSED 127.0.0.1:443",
+    "reset (raw)": "Error: read ECONNRESET: connection reset by peer",
+    "dns (raw)": "Error: could not resolve host api.x.ai",
+    "tls (raw)": "Error: TLS handshake timeout",
+    "timeout (raw)": "Error: connect timeout while reaching api.x.ai",
+    "503 (raw)": "Error: HTTP 503 service_unavailable",
+    "503 (versioned status line)": "HTTP/1.1 503 service_unavailable",
+    "legacy empty model list": "Cannot use this model: grok-9\nAvailable models:",
+    "legacy empty model list, then a structured error": "Cannot use this model: grok-9\nAvailable models:\n"
+                                                 + json.dumps({"type": "error", "message": "request failed"}),
+    "legacy empty model list, trailing event": "Cannot use this model: grok-9\nAvailable models:\n"
+                                               + json.dumps({"type": "error", "message": "exiting"}),
+}
+
+
+@pytest.mark.parametrize("diagnostic", TRANSPORT_DIAGNOSTICS.values(), ids=TRANSPORT_DIAGNOSTICS)
+def test_grok_transport_diagnostic_without_a_verdict_is_a_transient_failure(env, diagnostic):
+    env.plan(stream=lines(GROK_INIT, diagnostic), rc=1)
+    r = env.run("grok", "review")
+    assert (r.status, r.exit_code, r.cooldown_until, r.transient) == ("failure", 1, None, True)
+
+
+@pytest.mark.parametrize("diagnostic", TRANSPORT_DIAGNOSTICS.values(), ids=TRANSPORT_DIAGNOSTICS)
+@pytest.mark.parametrize("verdict", ["REVIEW: pass", "RESULT: ready", "RESULT: failed rc=1 while checking"])
+def test_grok_transport_diagnostic_before_a_verdict_keeps_the_verdict(env, diagnostic, verdict):
+    env.plan(stream=lines(GROK_INIT, diagnostic) + grok_stream(verdict))
+    r = env.run("grok", "review")
+    assert r.outcome == verdict and not r.transient
+
+
+def test_grok_transport_diagnostic_in_a_run_the_runner_killed_is_a_timeout_not_transient(env):
+    env.plan(stream=lines(GROK_INIT, "Error: connect ECONNREFUSED 127.0.0.1:443"), rc=124)
+    r = env.run("grok", "review")
+    assert (r.status, r.transient) == ("timeout", False)
+
+
+NOT_EVIDENCE = {
+    "assistant text": lines(GROK_INIT, {"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "the request failed: connection refused (ECONNREFUSED)"}]}}),
+    "tool output": lines(GROK_INIT, {"type": "tool_result", "content": "curl: (7) Failed: Connection refused"}),
+    "failed result text": lines(GROK_INIT, {"type": "result", "subtype": "error", "is_error": True,
+                                            "result": "connect ECONNREFUSED api.x.ai:443; TLS handshake failed"}),
+    "populated model list": "Cannot use this model: grok-9\nAvailable models:\n- grok-4.7\n- grok-4.6\n",
+    "populated model list, unbulleted": "Cannot use this model: grok-9\nAvailable models:\n  claude-sonnet-4.5\n",
+    "populated model list on the line": "Cannot use this model: grok-9. Available models: grok-4.7, grok-4.6\n",
+}
+
+
+@pytest.mark.parametrize("stream", NOT_EVIDENCE.values(), ids=NOT_EVIDENCE)
+def test_grok_text_that_only_quotes_a_transport_error_is_not_transient(env, stream):
+    env.plan(stream=stream, rc=1)
+    r = env.run("grok", "review")
+    assert (r.status, r.transient) == ("failure", False)
+
+
+def test_grok_transport_diagnostic_after_a_capacity_stop_without_a_verdict_is_still_busy(env):
+    env.plan(stream=lines(GROK_INIT, "Error: rate_limited", "Error: connect ECONNREFUSED 127.0.0.1:443"), rc=1)
+    r = env.run("grok", "review")
+    assert (r.status, r.transient) == ("busy", False)
+
+
 def test_grok_read_only_run_is_reset(env, cli):
     head = env.head()
     env.plan(stream=grok_stream("REVIEW: pass"), dirty=True)

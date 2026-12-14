@@ -12,7 +12,7 @@ import pytest
 
 from baton import dispatch, hooks
 from conftest import in_flight, without_tier_tables
-from test_agents import CODEX_STREAM, FAKE_CLI, claude_stream, lines
+from test_agents import CODEX_STREAM, FAKE_CLI, GROK_INIT, TRANSPORT_DIAGNOSTICS, claude_stream, lines
 
 REAL_SETTINGS = str(Path(dispatch.__file__).resolve().parents[1] / "bin" / "settings.json")
 FAKE_TELEMETRY = f"""#!{sys.executable}
@@ -624,3 +624,51 @@ def test_a_claude_spec_review_flags_a_reply_without_an_outcome_as_no_verdict(run
     out = runner.run("claude", "spec_review")
     assert out["no_verdict"] is no_verdict
     assert out["rc"] == (1 if no_verdict else 0)
+
+
+# --- a CLI that could not reach its vendor (ADR 0052) -------------------------------------------
+
+CONNECTION = TRANSPORT_DIAGNOSTICS["refused (raw)"]
+SERVICE_EDGE = TRANSPORT_DIAGNOSTICS["503 (event)"]
+UNRELATED_503 = {"type": "error", "status": 500, "code": "service_unavailable", "message": "incident 503"}
+
+
+def grok_dispatch(runner, stream, rc=1):
+    runner.plan(stream=stream, rc=rc)
+    return runner.run("grok", "review"), runner.state_dir / "grok-cooldown-until"
+
+
+@pytest.mark.parametrize("edge", [SERVICE_EDGE, "HTTP/1.1 503 service_unavailable"], ids=["event", "versioned line"])
+def test_a_service_edge_failure_without_a_verdict_is_a_failure_with_no_cooldown(runner, edge):
+    out, cooldown = grok_dispatch(runner, lines(GROK_INIT, edge))
+    assert (out["rc"], out["status"], out["defer"]) == (1, "failure", "") and not cooldown.exists()
+
+
+@pytest.mark.parametrize("stream", [UNRELATED_503, {**UNRELATED_503, "status": 1503}, "HTTP 1503 service_unavailable"],
+                         ids=["incident 503", "status 1503", "HTTP 1503"])
+def test_an_unrelated_503_is_not_a_service_edge_failure(runner, stream):
+    out, cooldown = grok_dispatch(runner, lines(GROK_INIT, stream))
+    assert (out["rc"], out["status"]) == (75, "busy") and cooldown.exists()
+
+
+def test_a_result_that_only_quotes_rate_limited_does_not_hide_a_connection_failure(runner):
+    quoting = {"type": "result", "subtype": "error", "is_error": True, "result": "the CLI said rate_limited"}
+    out, cooldown = grok_dispatch(runner, lines(GROK_INIT, CONNECTION, quoting))
+    assert (out["rc"], out["status"], out["defer"]) == (1, "failure", "") and not cooldown.exists()
+
+
+@pytest.mark.parametrize("diagnostics, status", [
+    (["Error: rate_limited"], "busy"),
+    ([CONNECTION, "Error: rate_limited"], "busy"),
+    (["Error: usage_limit_reached"], "quota"),
+    ([CONNECTION, "Error: usage_limit_reached"], "quota"),
+])
+def test_a_capacity_or_quota_stop_without_a_verdict_defers_even_after_a_transport_diagnostic(runner, diagnostics, status):
+    out, cooldown = grok_dispatch(runner, lines(GROK_INIT, *diagnostics))
+    assert (out["rc"], out["status"]) == (75, status) and cooldown.read_text().strip().isdigit()
+
+
+def test_a_rate_limited_diagnostic_before_a_review_verdict_returns_the_verdict(runner):
+    from conftest import grok_stream
+    out, cooldown = grok_dispatch(runner, lines("Error: rate_limited") + grok_stream("REVIEW: pass"), rc=0)
+    assert (out["rc"], out["status"], out["outcome"]) == (0, "success", "REVIEW: pass") and not cooldown.exists()

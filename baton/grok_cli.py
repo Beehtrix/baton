@@ -5,6 +5,7 @@ quota deferral could leave the change behind."""
 import contextlib
 import json
 import os
+import re
 import selectors
 import shutil
 import subprocess
@@ -34,7 +35,19 @@ SUPPORTED_ROLES = frozenset({
 QUOTA_SOURCE = "api"
 QUOTA_WINDOWS = frozenset({"seven_day"})
 QUOTA_ERROR = r"usage_limit_reached|usage_pool_exhausted"
-BUSY_ERROR = r"global_rate_limit|concurrency_limit|service_unavailable|rate_limited"  # only a run with no verdict is busy
+CAPACITY_ERROR = r"global_rate_limit|concurrency_limit|rate_limited"
+BUSY_ERROR = rf"{CAPACITY_ERROR}|service_unavailable"  # only a run with no verdict is busy
+# What the CLI prints when it could not reach the vendor (ADR 0052), matched per diagnostic line:
+# a 503 service_unavailable, a refused or reset connection, DNS, TLS and request/connect timeouts.
+# `Cannot use this model` counts only when its `Available models:` list is empty.
+HTTP_503 = r"(?:HTTP(?:/\d(?:\.\d)?)?|status(?:[_ ]?code)?)[ :=]*503"   # the whole status value, not `1503`
+TRANSPORT_ERROR = re.compile(
+    rf"{HTTP_503}\b.*service_unavailable|service_unavailable.*{HTTP_503}\b"
+    r"|connection (?:refused|reset)|ECONN(?:REFUSED|RESET)|could not resolve host|ENOTFOUND|EAI_AGAIN"
+    r"|no such host|name resolution|(?:TLS|SSL)\b.*(?:handshake|certificate|error)|certificate verify failed"
+    r"|(?:request|connect(?:ion)?)[ _-]time(?:d[ _-]?out|out)|ETIMEDOUT"
+    r"|Cannot use this model[^\n]*\n?[ \t]*Available models:[ \t]*(?:\[\s*\]|$(?!\n[ \t]*(?!\{|\x1e|(?:error|warn(?:ing)?|fatal|exiting)\b)\S))",
+    re.IGNORECASE | re.MULTILINE)
 IMAGES = True
 SCAN = False
 ROUTE_FIELDS = frozenset({"model", "effort"})

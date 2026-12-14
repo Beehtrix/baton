@@ -33,6 +33,16 @@ _GH_CLIENT_ERROR = re.compile(r"HTTP 4\d\d")
 _PUSH_CLIENT_ERROR = re.compile(r"(?:HTTP |The requested URL returned error: )4\d\d\b", re.IGNORECASE)
 
 
+def agent_transient(diagnostics, evidence, *, verdict, launched, killed):
+    """True when an agent CLI that ended without a VERDICT could not reach its vendor: it was LAUNCHED,
+    the runner did not KILL it, and its vendor DIAGNOSTICS match the adapter's transport EVIDENCE
+    (a pattern, or None for an adapter that supplies none). Auth, quota and capacity stops are
+    settled before this is asked (agents.classify)."""
+    if evidence is None or verdict or killed or not launched:
+        return False
+    return evidence.search(diagnostics) is not None
+
+
 def gh_transient(result):
     """True when a `gh` result failed due to the network or GitHub's edge."""
     stderr = result.stderr or ""
