@@ -708,11 +708,11 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 5,
+        "y": 20,
         "w": 24,
         "h": 8
       },
-      "description": "X: time; Y: Agent. Green Active = an agent invocation overlapped the preceding observed collection interval, including short runs completed between polls. Gray Idle = no invocation overlapped that observed interval. Orange Unknown = failed/stale collection or a gap over 150 seconds. This is interval activity, not exact run boundaries or current process state; see Current executions for what is running now. About one-minute collection resolution, so a 5 s run and a busy minute look the same here; see Agent busy fraction below for how much of each bucket was busy; range aggregation preserves active buckets when zooming out, which can widen visible activity blocks. Existing missed instantaneous samples are not backfilled. All Agents remain visible regardless of Agent/Role filters. Before interval rollout, available legacy instantaneous observations are retained and may omit short runs.",
+      "description": "X: time; Y: Agent. Green Active = an agent invocation overlapped the preceding observed collection interval, including short runs completed between polls. Gray Idle = no invocation overlapped that observed interval. Orange Unknown = failed/stale collection or a gap over 150 seconds. This is interval activity, not exact run boundaries or current process state; see Current executions for what is running now. About one-minute collection resolution, so a 5 s run and a busy minute look the same here; see Agent busy fraction above for how much of each bucket was busy; range aggregation preserves active buckets when zooming out, which can widen visible activity blocks. Existing missed instantaneous samples are not backfilled. All Agents remain visible regardless of Agent/Role filters. Before interval rollout, available legacy instantaneous observations are retained and may omit short runs.",
       "targets": [
         {
           "refId": "A",
@@ -794,10 +794,10 @@
       "id": 114,
       "type": "timeseries",
       "title": "Agent busy fraction",
-      "description": "Share of each bucket during which at least one invocation of the agent was running: rate of baton_active_seconds_total. 100% = busy the whole bucket; a 5 s run in a one-minute bucket shows about 8%. Overlapping invocations of one agent count once. An average, so it stays correct when zooming out, unlike the Active/Idle timeline above, which keeps any activity. Unknown intervals (failed reads, gaps over 150 s) add no time, so check the timeline for Unknown before reading a dip as idle. \"Running\" includes waiting for the model, tools and the network. All Agents remain visible regardless of Agent/Role filters. No data before the counter rollout.",
+      "description": "Share of each bucket during which at least one invocation of the agent was running: rate of baton_active_seconds_total. 100% = busy the whole bucket; a 5 s run in a one-minute bucket shows about 8%. Overlapping invocations of one agent count once. An average, so it stays correct when zooming out, unlike the Active/Idle timeline below, which keeps any activity. Unknown intervals (failed reads, gaps over 150 s) add no time, so check the timeline for Unknown before reading a dip as idle. \"Running\" includes waiting for the model, tools and the network. All Agents remain visible regardless of Agent/Role filters. No data before the counter rollout.",
       "gridPos": {
         "x": 0,
-        "y": 13,
+        "y": 5,
         "w": 24,
         "h": 7
       },
@@ -865,7 +865,7 @@
       "title": "Quota balances by provider",
       "gridPos": {
         "x": 0,
-        "y": 20,
+        "y": 12,
         "w": 24,
         "h": 8
       },

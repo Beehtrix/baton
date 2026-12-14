@@ -31,3 +31,16 @@ def test_dashboard_discovers_vendors_by_host():
     join, organize = executions['transformations']
     assert join['options']['byField'] == 'agent'
     assert organize['options']['renameByName']['display_name'] == 'Agent'
+
+
+def test_dashboard_busy_fraction_and_quota_follow_at_a_glance():
+    panels = {p['title']: p for p in json.loads(DASHBOARD.read_text())['panels']}
+    assert panels['Activity & quota']['gridPos']['y'] == 4
+    previous = panels['Activity & quota']['gridPos']
+    for title in ('Agent busy fraction', 'Quota balances by provider', 'Agent activity'):
+        grid = panels[title]['gridPos']
+        assert grid['y'] == previous['y'] + previous['h'], title
+        previous = grid
+    assert previous['y'] + previous['h'] == 28
+    assert 'timeline above' not in panels['Agent busy fraction']['description']
+    assert 'busy fraction below' not in panels['Agent activity']['description']
