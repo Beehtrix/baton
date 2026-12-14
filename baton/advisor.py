@@ -31,9 +31,9 @@ from .common import analyst_result
 
 LABELS = {"claude": "Claude", "deepseek": "DeepSeek"}
 CLAUDE_OUTPUT_BYTES = 512 * 1024
-PROMPT_VERSION = "9"
-OBSERVATION_PROMPT_VERSION = "5"
-QUESTIONS_PROMPT_VERSION = "7"
+PROMPT_VERSION = "10"
+OBSERVATION_PROMPT_VERSION = "6"
+QUESTIONS_PROMPT_VERSION = "8"
 LOOP_FACTS_VERSION_SUFFIX = "+loop-facts"
 ADVISOR_DOOR_DEFAULT = "advisor marked a one-way door"
 ADVISOR_DOOR_CAP = 200
@@ -638,7 +638,7 @@ def instructions(actions, category=None, loop_facts=False):
                    "(author seeding, verification, or worktree preparation) without resetting its budget. "
                    "Preserve local work; do not force destructive cleanup.")
     system += "\n" + prompts.expand_partials(
-        "{{> advisor-one-way-door}}",
+        "{{> advisor-one-way-door}}\n{{> advisor-episode}}",
         (claude_cli.code_root() / "bin" / "partials",),
         SimpleNamespace(prompt_dir=None),
     )

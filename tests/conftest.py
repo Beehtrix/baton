@@ -583,6 +583,14 @@ def advisor_stops_are_no_one_way_door(monkeypatch):
     monkeypatch.setattr(handoff, "one_way_door", lambda *args, **kwargs: "")
 
 
+@pytest.fixture(autouse=True)
+def advisor_stops_read_no_episode(monkeypatch):
+    """A test of another behaviour sends the caller's decision-point text alone: the episode block reads
+    GitHub (ADR 0032). tests/test_episode.py restores episode.build."""
+    from baton import episode
+    monkeypatch.setattr(episode, "build", lambda env, *, focus, **kwargs: focus)
+
+
 SYSTEM_TEMP = Path(tempfile.gettempdir())   # also holds FULL
 LOG_ROOTS = None   # where a runner log may be written; None: pytest's base temp and SYSTEM_TEMP
 

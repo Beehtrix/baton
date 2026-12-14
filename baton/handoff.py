@@ -22,6 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import advisor, agents, names, notify, pr_contract, recovery, recovery_step, statefile
+from . import episode as episode_block   # `episode` is a perform() parameter
 from . import pr as pr_helpers
 from .common import MODEL_FIELD, parse_role_header
 from .quota import atomic_json
@@ -1396,7 +1397,8 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
         return finish(same)
     door = one_way_door(env, kind, number)
     typed = entry.mode == "observe" or any(action not in advisor.GRANTING for action in offered)
-    decision = advisor.advise(env, reason, number, snapshot or _minimal_snapshot(env, reason, kind, number, title, text),
+    focus = snapshot or _minimal_snapshot(env, reason, kind, number, title, text)
+    decision = advisor.advise(env, reason, number, episode_block.build(env, kind=kind, number=number, reason=reason, focus=focus),
                              offered, task_kind=kind,
                              revalidate=revalidate, rule=HANDOFF, mode=mode, terminal=not offered, spent_handoff=True,
                              category=entry.category if typed else None, grant_round=grant_round, fields=fields,

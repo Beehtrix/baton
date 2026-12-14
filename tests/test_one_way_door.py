@@ -684,9 +684,9 @@ def test_advisor_only_mark_from_fallback_replays_without_calling_backend_again(a
 
 @pytest.mark.parametrize("backend", ["claude", "deepseek"])
 @pytest.mark.parametrize("variant, point, kind, actions, expected_version", [
-    ("granting", "review_limit", "pr", ("extra_round",), "9"),
-    ("typed", "review_author_state_failed", "pr", ("retry_step",), "5"),
-    ("questions", "spec_questions", "issue", ("answer_spec_questions",), "7"),
+    ("granting", "review_limit", "pr", ("extra_round",), "10"),
+    ("typed", "review_author_state_failed", "pr", ("retry_step",), "6"),
+    ("questions", "spec_questions", "issue", ("answer_spec_questions",), "8"),
 ])
 def test_both_adapters_send_expanded_one_way_door_partial_and_bumped_versions(
         adv, world, monkeypatch, backend, variant, point, kind, actions, expected_version):
