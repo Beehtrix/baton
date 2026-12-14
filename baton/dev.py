@@ -905,6 +905,11 @@ def run(tick, issue):
             return 80
         if tick.parent_waits(issue):   # a child may have opened while the spec ran
             return 80
+        # The spec step may have re-applied the label with the App token after the owner removed it:
+        # development needs the owner's own label (or the parent's authorization) as of now.
+        if not tick.owner_ready(issue) and not tick.child_authorized(issue):
+            tick.log(f"#{issue}: ready-for-agent is not the owner's after the spec loop; waiting")
+            return 80
         fetched = git_retry.run(["git", "-C", tick.repo_dir, "fetch", "-q", "--prune", "origin"], log=tick.log)
         fetch = "failed" if fetched.returncode else "fetched"
         payload = runner.issue_payload()

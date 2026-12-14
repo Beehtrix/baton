@@ -25,7 +25,7 @@ import time
 from typing import NamedTuple
 
 from . import advisor, agents, base_note, check_verdicts, checkpoint, checks as check_section, conflict_fix, design_findings, dispatch, fix, handoff as owner_handoff, hooks as telemetry, merge, notify, pick, pr as pr_helpers, prompts, runner_facts, scratch, tiers, vendors
-from .common import MODEL_FIELD, Deferred, Exhausted, PROFILE_MARKER, RestoreFailed, cited_adr_keys, git, defang_markers, model_suffix
+from .common import MODEL_FIELD, bot_login_of, runner_authored, trusted_comment, Deferred, Exhausted, PROFILE_MARKER, RestoreFailed, cited_adr_keys, git, defang_markers, model_suffix
 from .eligibility import list_open_issues
 from . import recovery as task_recovery
 
@@ -135,7 +135,7 @@ def created(value):
     return f' created="{jq_str(value)}"' if value else ""
 
 
-def issue_context_from(issue, data, owner, limit):
+def issue_context_from(issue, data, owner, limit, bot=""):
     """Format an already-fetched issue payload; empty when DATA is missing."""
     if not data:
         return ""
@@ -143,22 +143,22 @@ def issue_context_from(issue, data, owner, limit):
     for comment in data.get("comments") or ():
         login = (comment.get("author") or {}).get("login") or ""
         body = comment.get("body") or ""
-        if body.startswith(PROFILE_MARKER):
+        if body.startswith(PROFILE_MARKER):   # the shared rule below drops it too; keep it from the advisor branches
             continue
         # Advisor answers are runner-wrapped owner posts: keep them out of owner context (#125).
         answer = ANSWER_MARKER.match(body)
-        if login == owner and answer:
+        if runner_authored(login, owner, bot) and answer:
             safe = cut(body, limit).replace("</advisor-answer>", "<\\/advisor-answer>")
             author = {"claude": "Claude", "deepseek": "DeepSeek"}[answer[1]]
             lines.append(f'<advisor-answer author="{author}">\n{safe}\n</advisor-answer>')
             continue
         adoption = ADOPTION_MARKER.match(body)
-        if login == owner and adoption:   # the advisor's, never the owner's words (ADR 0018)
+        if runner_authored(login, owner, bot) and adoption:   # the advisor's, never the owner's words (ADR 0018)
             safe = cut(body, limit).replace("</advisor-adoption>", "<\\/advisor-adoption>")
             author = {"claude": "Claude", "deepseek": "DeepSeek"}[adoption[1]]
             lines.append(f'<advisor-adoption author="{author}">\n{safe}\n</advisor-adoption>')
             continue
-        if login == owner:
+        if trusted_comment(login, body, owner, bot):
             lines.append(f'<issue-comment author="{login}"{created(comment.get("createdAt"))}>\n{cut(body, limit)}\n</issue-comment>')
     return "".join(f"{line}\n" for line in lines)
 
@@ -179,7 +179,7 @@ def issue_context(env, issue, data=None):
             data = json.loads(result.stdout)
         except (ValueError, TypeError):
             return ""
-    return issue_context_from(issue, data, owner, limit)
+    return issue_context_from(issue, data, owner, limit, bot_login_of(env))
 
 
 @session.scoped
@@ -300,10 +300,10 @@ def read_agent_comment(repo, owner, pr, marker, round):
     return body, not body
 
 
-def marked_comment(comments, owner, marker, round):
+def marked_comment(comments, owner, marker, round, bot=""):
     prefix = f"<!-- {marker} round={round} "
     bodies = [c.get("body") or "" for c in comments
-              if (c.get("author") or {}).get("login") == owner and (c.get("body") or "").startswith(prefix)]
+              if runner_authored((c.get("author") or {}).get("login"), owner, bot) and (c.get("body") or "").startswith(prefix)]
     return bodies[-1].rstrip("\n") if bodies else ""
 
 

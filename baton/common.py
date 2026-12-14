@@ -238,6 +238,31 @@ def prepend_author_marker(body, marker):
 PROFILE_MARKER = "<!-- baton-profile "
 
 
+def runner_authored(login, owner, bot_login=""):
+    """Whether LOGIN is the runner: the owner (the author before the App cutover, ADR 0047) or the
+    configured bot login in either form GitHub reports it, `<slug>[bot]` (REST) and `app/<slug>`
+    (GraphQL, `gh`). Authorization checks compare with the owner login directly instead."""
+    if not login:
+        return False
+    if login == owner:
+        return True
+    return bool(bot_login) and login in (bot_login, "app/" + bot_login.removesuffix("[bot]"))
+
+
+def trusted_comment(login, body, owner, bot_login=""):
+    """Whether an issue comment may steer the work: not a profile comment, and either the owner's or a
+    marked runner comment. The one rule the spec context and the spec-step digest share."""
+    if body.startswith(PROFILE_MARKER):
+        return False
+    return login == owner or body.startswith("<!-- baton") and runner_authored(login, owner, bot_login)
+
+
+def bot_login_of(env):
+    """The configured App's bot login, or '' with no App."""
+    app = env.config.github_app
+    return app.bot_login if app else ""
+
+
 def strip_markers(text):
     """Drop every line carrying an baton marker; only the runner adds trusted ones."""
     return "\n".join(line for line in text.split("\n") if "<!-- baton-" not in line)

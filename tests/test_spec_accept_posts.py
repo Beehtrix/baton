@@ -14,7 +14,7 @@ import pytest
 from baton import dev, handoff, session, spec, tick
 from baton.common import Deferred
 from test_spec import (  # noqa: F401  (fixtures)
-    ACCEPT, CHANGES, EXCERPT, N, _flaky_calls, _spec_clock, record_bodies, advice, advised, comments_down, defers, denied_failure,
+    ACCEPT, CHANGES, EXCERPT, N, RUNNER_FORMS, post_as, _flaky_calls, _spec_clock, record_bodies, advice, advised, comments_down, defers, denied_failure,
     loop, reviser, spec_handoffs, wall_clock,
 )
 
@@ -138,7 +138,9 @@ def test_a_pending_accept_post_exhausts_across_both_delays(loop, monkeypatch, sp
     assert [run["role"] for run in loop.runs] == ["spec_review", "spec", "spec_review"]
 
 
-def test_a_lost_accept_response_is_recognized_without_a_second_write(loop, monkeypatch):
+@pytest.mark.parametrize("form", RUNNER_FORMS)
+def test_a_lost_accept_response_is_recognized_without_a_second_write(loop, monkeypatch, form):
+    post_as(loop, monkeypatch, form)
     call, writes = spec.pr_helpers.call, []
     loop.script = [ACCEPT]
 
@@ -349,7 +351,9 @@ def test_a_pending_accept_post_that_finds_its_verdict_continues_without_repostin
     assert sum(c[:2] == ["pr", "merge"] for c in loop.gh.calls) == 1
 
 
-def test_a_lost_pending_accept_response_merges_and_publishes_once(loop, monkeypatch):
+@pytest.mark.parametrize("form", RUNNER_FORMS)
+def test_a_lost_pending_accept_response_merges_and_publishes_once(loop, monkeypatch, form):
+    post_as(loop, monkeypatch, form)
     call = spec.pr_helpers.call
     loop.script = [CHANGES, reviser(commit=True), ACCEPT]
     wall_clock(monkeypatch)
@@ -1210,7 +1214,7 @@ def test_a_saved_answer_intent_reads_back_either_marker(backend):
     body = f"<!-- baton-advisor-answer round=1 questions=abc123 by={backend} -->\nanswer"
     data = {"comments": [{"id": "q", "author": {"login": "owner"}, "body": "questions"},
                          {"id": "a", "author": {"login": "owner"}, "body": body}]}
-    owner = SimpleNamespace(env=SimpleNamespace(owner="owner"))
+    owner = SimpleNamespace(env=SimpleNamespace(owner="owner", config=SimpleNamespace(github_app=None)))
     assert list(spec.Spec.posted_answer_bodies(owner, data, {"question_id": "q", "questions": "abc123"})) == [body]
 
 

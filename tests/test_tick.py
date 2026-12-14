@@ -972,6 +972,7 @@ def make_devrun(ctx, monkeypatch):
     state.issue, state.runs, state.verify, state.script = issue, [], (0, "", 0), []
     state.gh.answers["issue view"] = {"title": "A title", "body": "A body", "comments": []}
     state.gh.answers["pr create"] = "https://github.com/owner/app/pull/301\n"
+    label_history(state, issue, [label_event(1, "owner")])   # the owner's label authorizes the run after a spec loop
     for branch in ("agent/issue-300", "cursor/issue-300"):   # no closed PR: the push and resume read it (#303)
         state.gh.answers[f"api repos/owner/app/pulls?state=all&head=owner:{branch}&per_page=100"] = [[]]
     monkeypatch.setattr(spec, "verdict_plan", lambda env, n, listed=None: "the plan")

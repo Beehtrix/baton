@@ -13,7 +13,7 @@ import pytest
 from baton import dev, handoff, session, spec, tick
 from baton.common import Deferred
 from test_spec import (  # noqa: F401  (fixtures)
-    ACCEPT, CHANGES, GATED, N, VERDICT_BODY, _flaky_calls, _spec_clock, advised, comments_down, defers, gated, loop,
+    ACCEPT, CHANGES, GATED, N, RUNNER_FORMS, VERDICT_BODY, post_as, _flaky_calls, _spec_clock, advised, comments_down, defers, gated, loop,
     refused, reviser, spec_handoffs,
 )
 
@@ -81,7 +81,9 @@ def test_tick_exhausts_a_waiting_spec_post_across_both_delays(loop, monkeypatch,
 
 
 @pytest.mark.parametrize("kind", ["review", "reply"])
-def test_a_lost_spec_comment_response_is_recognized_without_a_second_write(loop, monkeypatch, kind):
+@pytest.mark.parametrize("form", RUNNER_FORMS)
+def test_a_lost_spec_comment_response_is_recognized_without_a_second_write(loop, monkeypatch, kind, form):
+    post_as(loop, monkeypatch, form)
     call, writes = spec.pr_helpers.call, []
     marker = f"<!-- baton-spec-{kind} round=1"
     loop.script = [CHANGES, reviser(), ACCEPT]

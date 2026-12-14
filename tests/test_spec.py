@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from baton import merge, session, spec
+from baton import merge, review, session, spec
 from baton.common import Deferred
 from baton.config import load
 from conftest import flaky_gh, issue_snapshot_pages, sh
@@ -46,6 +46,7 @@ class FakeGH:
 
     def __init__(self, owner):
         self.owner, self.calls = owner, []
+        self.writer = None   # (author login, REST user login) the runner posts as; None is the owner
         self.body, self.comments, self.labels = "Goal\nOld step\n", [], {"needs-triage", "ready-for-human"}
         self.issue_state = "OPEN"
         self.parent, self.parent_unreadable = None, False
@@ -86,8 +87,8 @@ class FakeGH:
         self._head_oid = value
 
     def _comment(self, body, author=None):
-        row = {"id": self._next_comment_id, "user": {"login": author or self.owner},
-               "author": {"login": author or self.owner}, "body": body}
+        graphql, rest = (author, author) if author else self.writer or (self.owner, self.owner)
+        row = {"id": self._next_comment_id, "user": {"login": rest}, "author": {"login": graphql}, "body": body}
         self._next_comment_id += 1
         self.comments.append(row)
         return row
@@ -290,6 +291,18 @@ def loop(worktree, tmp_path, monkeypatch):
     state.path = lambda name: Path(env["STATE"], f"{name}-{N}")
     state.log = lambda: logged_text(env["LOGS"])
     return state
+
+
+RUNNER_FORMS = ["owner", "app/baton"]
+
+
+def post_as(loop, monkeypatch, form):
+    """Make the loop's runner post as FORM: the owner (before the App cutover) or the App's bot, which the
+    GraphQL read names `app/baton` and the REST read `baton[bot]` (#886, ADR 0047)."""
+    if form != "owner":
+        loop.gh.writer = ("app/baton", "baton[bot]")
+        for module in (spec, review):
+            monkeypatch.setattr(module, "bot_login_of", lambda env: "baton[bot]")
 
 
 def comments_down(monkeypatch, clock, until=1_060):
