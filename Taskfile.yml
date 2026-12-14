@@ -1,0 +1,7 @@
+version: '3'
+
+tasks:
+  rules:sync:
+    desc: "Write shared rules from docs/rules into marked blocks: task rules:sync -- <target-file> <rule>..."
+    cmds:
+      - uv run --frozen --no-dev python -m baton.rules_sync {{.CLI_ARGS}}
