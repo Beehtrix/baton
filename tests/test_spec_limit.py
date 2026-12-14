@@ -498,12 +498,10 @@ def test_a_failed_adoption_post_does_not_stop_the_round(advised):
     assert advised.gh.posted("<!-- baton-verdict: accept")
 
 
-def test_the_adoption_comment_reaches_the_revision_on_a_resumed_post(advised, monkeypatch):
+def defer_the_round_three_post(advised, monkeypatch):
+    """Run until the round-3 review post fails (the run defers); the next run resumes it after 1_060."""
     clock = _spec_clock(monkeypatch)
     call = spec.pr_helpers.call
-    advised.gh.comments = []
-    adoptable_loop(advised)
-    advised.script = [POINTS, reviser(), POINTS, reviser(), POINTS, reviser(), ACCEPT]
 
     def unavailable(*args, input=None, limit=None, **kw):
         body = args[args.index("--body") + 1] if "--body" in args else ""
@@ -515,6 +513,13 @@ def test_the_adoption_comment_reaches_the_revision_on_a_resumed_post(advised, mo
     with pytest.raises(Deferred):
         advised.run()
     clock["now"] = 1_060
+
+
+def test_the_adoption_comment_reaches_the_revision_on_a_resumed_post(advised, monkeypatch):
+    advised.gh.comments = []
+    adoptable_loop(advised)
+    advised.script = [POINTS, reviser(), POINTS, reviser(), POINTS, reviser(), ACCEPT]
+    defer_the_round_three_post(advised, monkeypatch)
     assert advised.run() is True
     assert len(adoptions(advised)) == 1
     ctxs = [p.read_text() for p in sorted(Path(advised.env["CTX"]).glob(f"issue-{N}-spec-*revise*.md"))]

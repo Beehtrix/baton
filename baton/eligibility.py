@@ -312,6 +312,30 @@ def inherited(gh_json, repo, issue, owner):
     return inherit.parent_of(gh_json, repo, issue) is not None and not owner_ready(gh_json, repo, issue, owner)
 
 
+def parent_link(repo, issue):
+    """(state, number, login) of ISSUE's native parent, read through the shared GitHub client without a
+    failure log. State: "none" (HTTP 404), "foreign" (another repository), "failed" (any other failure or
+    an unusable answer) or "found"; LOGIN is who opened the parent."""
+    from . import pr as pr_helpers
+    result = pr_helpers.gh("api", f"repos/{repo}/issues/{issue}/parent", quiet=True)
+    if pr_helpers.mint_failed(result):
+        return "failed", None, ""   # inheritance unknown: a 404 from the installation lookup is not "no parent"
+    if result.returncode != 0:
+        text = f"{result.stdout or ''}{result.stderr or ''}"
+        return ("none" if re.search(r"\b404\b|Not Found", text) else "failed"), None, ""
+    try:
+        data = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return "failed", None, ""
+    if not isinstance(data, dict) or type(data.get("number")) is not int:
+        return "failed", None, ""
+    number = inherit.parent_number(data, repo)
+    if number is None:
+        return "foreign", None, ""
+    user = data.get("user")
+    return "found", number, (user.get("login") or "") if isinstance(user, dict) else ""
+
+
 def inherited_now(repo, issue, owner, state=None):
     """Whether ISSUE runs on inheritance, read through the shared GitHub client without a failure log:
     for the writers that decide whether to add ready-for-agent (spec acceptance, slice settlement).
@@ -322,19 +346,9 @@ def inherited_now(repo, issue, owner, state=None):
     legacy: nothing writes it any more, and this check is its only reader."""
     if state is not None and Path(state, f"split-child-{issue}").exists():
         return True
-    from . import pr as pr_helpers
-    result = pr_helpers.gh("api", f"repos/{repo}/issues/{issue}/parent", quiet=True)
-    if pr_helpers.mint_failed(result):
-        return None   # inheritance unknown: a 404 from the installation lookup is not "no parent"
-    if result.returncode != 0:
-        text = f"{result.stdout or ''}{result.stderr or ''}"
-        return False if re.search(r"\b404\b|Not Found", text) else None
-    try:
-        data = json.loads(result.stdout)
-    except (TypeError, ValueError):
-        return None
-    if inherit.parent_number(data, repo) is None:
-        return None
+    state, _, _ = parent_link(repo, issue)
+    if state != "found":
+        return False if state == "none" else None
     return not owner_ready(lambda *args: default_gh_json(*args, quiet=True), repo, issue, owner)
 
 

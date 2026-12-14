@@ -50,6 +50,9 @@ class FakeGH:
         self.body, self.comments, self.labels = "Goal\nOld step\n", [], {"needs-triage", "ready-for-human"}
         self.issue_state = "OPEN"
         self.parent, self.parent_unreadable = None, False
+        self.parents = {}            # issue number (str) -> its /parent answer, for the ancestors of the task
+        self.ancestors = {}          # issue number (str) -> {title, body, state, lastEditedAt, comments}
+        self.parent_unreadable_for = set()   # issue numbers whose /parent read fails
         self.adr_pr, self.fails = "", set()
         self.flaky = {}   # "issue edit --body-file": [(stderr, landed), ...] failures before it works
         self.pr_state = "OPEN"
@@ -124,11 +127,25 @@ class FakeGH:
         if args[0] == "api" and "/sub_issues?" in args[1]:   # no sub-issues
             return subprocess.CompletedProcess(args, 0, "[[]]", "")
         if args[0] == "api" and args[1].endswith("/parent"):   # no parent (404) unless a test sets one
-            if self.parent_unreadable:
+            asked = args[1].split("/")[-2]
+            if asked == N:
+                answer, down = self.parent, self.parent_unreadable
+            else:
+                answer, down = self.parents.get(asked), asked in self.parent_unreadable_for
+            if down:
                 return subprocess.CompletedProcess(args, 1, "", "HTTP 503 unavailable")
-            if self.parent is None:
+            if answer is None:
                 return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
-            return subprocess.CompletedProcess(args, 0, json.dumps(self.parent), "")
+            return subprocess.CompletedProcess(args, 0, json.dumps(answer), "")
+        asked_issue = next((a.removeprefix("issue=") for a in args if a.startswith("issue=")), N)
+        if head == "api graphql" and asked_issue != N:   # an ancestor's snapshot
+            if asked_issue not in self.ancestors:
+                return subprocess.CompletedProcess(args, 1, "", "HTTP 503 boom")
+            row = self.ancestors[asked_issue]
+            comments = [{"id": i, "author": c.get("author"), "body": c["body"]}
+                        for i, c in enumerate(row.get("comments", []), 1)]
+            return subprocess.CompletedProcess(args, 0, json.dumps(issue_snapshot_pages(
+                {**row, "comments": comments})), "")
         if head == f"api repos/owner/app/issues/{N}/dependencies/blocked_by?per_page=100":
             if "blockers" in self.fails:
                 return subprocess.CompletedProcess(args, 1, "", "HTTP 503 boom")
