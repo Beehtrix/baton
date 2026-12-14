@@ -1274,3 +1274,42 @@ def test_upkeep_runs_in_the_supplied_session_whatever_is_ambient(upkeep, monkeyp
     finally:
         session._active.reset(token)
     assert [s.tools.get("GH_TOKEN") for s in seen] == [mine.tools.get("GH_TOKEN")]
+
+
+# --- a fix run that has nothing to change answers `adopted` with its evidence (#1035) -------------
+
+def real_no_change_fixes(loop, monkeypatch, answer):
+    """The loop's real fix run, its fixer committing nothing and answering the one Must fix with ANSWER."""
+    reviewer = review.dispatch.dispatch
+
+    def dispatch(vendor, role, prompt, tag, cwd, settings="", output="", *rest, **kwargs):
+        if role != "fix":
+            return reviewer(vendor, role, prompt, tag, cwd, settings, output, *rest, **kwargs)
+        text = f"## Must fix\n{answer}\n"
+        if output:   # the artifact protocol reads the answers from the file, the reply protocol from the reply
+            Path(output).write_text(text)
+        return {"rc": 0, "status": "success", "outcome": "RESULT: fixed", "model": "test", "defer": "",
+                "reply": f"{text}\nRESULT: fixed"}
+
+    loop.review_text = "## Must fix\n1. the test change\n"
+    monkeypatch.setattr(review.dispatch, "dispatch", dispatch)
+    monkeypatch.setattr(review.fix, "fix_pr", REAL_FIX)
+    monkeypatch.setattr(review.fix.Runner, "fetch_main", lambda *_: None)
+
+
+def test_a_no_change_fix_answering_adopted_with_evidence_goes_back_to_review_on_the_same_head(loop, monkeypatch):
+    real_no_change_fixes(loop, monkeypatch, "1. adopted — already on head at 6ca8970")
+    head = sh(loop.wt, "git", "rev-parse", "HEAD")
+    assert loop.run(fixer="grok", reviewer="codex") == 0
+    assert [a["role"] for a in loop.agents] == ["review", "review"], loop.log()
+    assert sh(loop.wt, "git", "rev-parse", "HEAD") == head and loop.merged == [PR]
+    assert not loop.labelled("ready-for-human") and not any("fix_no_commit" in line for line in loop.log())
+
+
+def test_a_reviewer_that_repeats_the_point_ends_at_the_review_limit_not_at_no_commit(loop, monkeypatch):
+    real_no_change_fixes(loop, monkeypatch, "1. adopted — already done")
+    loop.reviews[:] = ["changes", "changes"]
+    assert loop.run(fixer="grok", reviewer="codex") == 0
+    assert loop.merged == [] and loop.labelled("ready-for-human")
+    assert any("Still has must-fix items after 2 review rounds" in line for line in loop.log())
+    assert not any("fix_no_commit" in line for line in loop.log())

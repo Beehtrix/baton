@@ -42,6 +42,22 @@ def test_an_adopted_line_counts_when_its_named_place_was_edited():
     assert [n for n, _ in evaluate(reply, checks=True)[0]] == [2]
 
 
+@pytest.mark.parametrize("text", ["already on head at 6ca8970", "ran stat: inode 1234"])
+def test_in_a_run_that_changed_nothing_an_adopted_line_with_text_is_an_already_right_answer(text):
+    reply = f"## Must fix\n1. adopted — {text}\n2. rejected — r\n"
+    assert evaluate(reply, unchanged=True) == ([], False)
+
+
+def test_in_a_run_that_changed_nothing_a_bare_adopted_line_is_unanswered():
+    assert evaluate("## Must fix\n1. adopted\n2. rejected — r\n", unchanged=True)[0] == [(1, "adopted with no reason")]
+
+
+def test_in_a_run_with_changes_an_adopted_line_naming_no_changed_place_stays_unanswered():
+    reply = "## Must fix\n1. adopted — already on head at 6ca8970\n2. rejected — r\n"
+    why = evaluate(reply, unchanged=False)[0]
+    assert [(n, w.split(" at ")[0]) for n, w in why] == [(1, "adopted, but nothing changed")]
+
+
 def test_without_design_drops_answered_ids_and_an_emptied_section():
     feedback = "## Must fix\n1. a\n\n## Open design findings\nD1.1. one\nD1.2. two\n\n## Nits\nnone"
     kept = fix_gate.without_design(feedback, {"D1.1"})

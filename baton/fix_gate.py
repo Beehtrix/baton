@@ -46,10 +46,12 @@ def places(rest):
     return found
 
 
-def evaluate(numbers, reply, *, paths, description, task, checks):
+def evaluate(numbers, reply, *, paths, description, task, checks, unchanged=False):
     """(unanswered, adopted) of the required NUMBERS for REPLY: unanswered is [(number, why)]; adopted whether
     any line is `adopted`. PATHS are the paths this round changed; DESCRIPTION, TASK and CHECKS whether that
-    PR edit happened."""
+    PR edit happened. UNCHANGED: the run changed nothing at all, so an `adopted` line whose places did not change
+    is the "already right" answer the prompt asks `rejected` for: it counts like `rejected` with its text as the
+    reason and does not set the adopted flag (nothing is pushed, the next review judges it)."""
     given, unanswered, adopted = answers(reply), [], False
     for number in numbers:
         lines = given.get(number, [])
@@ -60,6 +62,9 @@ def evaluate(numbers, reply, *, paths, description, task, checks):
         elif lines[0][0] == "rejected":
             if not lines[0][1]:
                 unanswered.append((number, "rejected with no reason"))
+        elif unchanged:
+            if not lines[0][1]:
+                unanswered.append((number, "adopted with no reason"))
         else:
             adopted = True
             named = places(lines[0][1])

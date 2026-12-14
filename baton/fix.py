@@ -1785,7 +1785,8 @@ class Runner:
         self.gate_snapshot = {
             "must_fix": self.must_fix, "numbers": [number for number, _, _ in review.must_fix_items(self.must_fix)],
             "reply": self.gate_reply, "paths": (names or "").split("\n"), "description": bool(description),
-            "task": bool(task), "checks": checks, "shots": bool(self.screenshot_must_fix),
+            "task": bool(task), "checks": checks, "unchanged": not commit and not description and not task,
+            "shots": bool(self.screenshot_must_fix),
             "design_ids": list(self.design_ids), "head": head}
 
     def gate_conclude(self, pr, wt, fixer, source, feedback, head, url, *, snapshot=None, checks=None):
@@ -1797,7 +1798,8 @@ class Runner:
         self.gate_replies.append(snap["reply"])
         unanswered, adopted = fix_gate.evaluate(
             snap["numbers"], snap["reply"], paths=set(snap["paths"]), description=snap["description"],
-            task=snap["task"], checks=snap["checks"] if checks is None else checks)
+            task=snap["task"], checks=snap["checks"] if checks is None else checks,
+            unchanged=snap.get("unchanged", False) and not (snap["checks"] if checks is None else checks))
         self.gate_snapshot = None
         if not unanswered:
             self.gate_unanswered = []
