@@ -146,9 +146,9 @@ def test_config_load_admits_stub_and_rejects_unsupported_role(tmp_path):
     assert cfg.allows("stub", "screenshot_reviewer") is False
     path.write_text(with_stub(full_text()).replace(
         'roles = ["dev", "fixer", "reviewer", "spec_reviewer"]',
-        'roles = ["dev", "fixer", "reviewer", "spec_reviewer", "scan"]',
+        'roles = ["dev", "fixer", "reviewer", "spec_reviewer", "screenshot_reviewer"]',
     ))
-    with pytest.raises(config.ConfigError, match="scan"):
+    with pytest.raises(config.ConfigError, match="screenshot_reviewer"):
         config.load(path, home=tmp_path / "home")
 
 

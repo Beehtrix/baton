@@ -5,33 +5,15 @@ import re
 import pytest
 
 from baton import config, dispatch, initialization, session, vendors
+from conftest import SHOP_REPO
 
 ROOT = Path(__file__).resolve().parents[1]
 TEXT = (ROOT / 'config.example.toml').read_text()
 
 # Another project: two directories, its own owner, its own secret and tool variables.
-OTHER = re.sub(r'(?ms)^\[\[repos\]\]\n.*?(?=^\[)', '''[[repos]]
-gh_repo = "acme/shop"
-owner = "alice"
-ci_fixable_checks = []
-scan_areas = []
-env_files = "~/shop-env"
-secret_env_file = "~/shop-env/.secrets"
-secret_env_keys = ["SHOP_API_KEY"]
-tmp_prefixes = []
-ci_command = "make check"
-prompt_dir = ""
-verify_hook = ""
-e2e_hook = ""
-gate_hook = ""
-nightly_hook = ""
-gate_target = ""
-gate_option = ""
-
-''', TEXT)
+OTHER = re.sub(r'(?ms)^\[\[repos\]\]\n.*?(?=^\[)', SHOP_REPO + '\n', TEXT)
 OTHER = re.sub(r'(?ms)^\[repos\.areas\]\n.*?(?=^\[)', '[repos.areas]\nweb = "frontend"\nserver = "backend"\n\n', OTHER)
 OTHER = re.sub(r'(?ms)^\[repos\.env\]\n.*?(?=^\[)', '[repos.env]\nSHOP_DATA = "~/data/shop.db"\nSHOP_MODE = "test"\n\n', OTHER)
-OTHER = re.sub(r'(?m)^scan = true$', 'scan = false', OTHER)
 
 
 def write(tmp_path, text):
@@ -84,11 +66,6 @@ def test_the_removed_milestone_field_is_refused_by_name_without_its_value(tmp_pa
     with pytest.raises(config.ConfigError, match=r'^repos\.agent_milestone was removed') as refused:
         load_other(tmp_path, text)
     assert 'Secret sprint' not in str(refused.value)
-
-
-def test_scan_areas_are_required_only_when_scanning(tmp_path):
-    with pytest.raises(config.ConfigError, match='scan_areas'):
-        load_other(tmp_path, OTHER.replace('scan = false', 'scan = true'))
 
 
 def test_areas_follow_the_configured_directories(tmp_path):

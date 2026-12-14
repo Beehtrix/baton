@@ -136,11 +136,11 @@ def other_repo(tmp_path, **extra):
     source = full_text()
     body = '\n'.join([
         '[[repos]]', 'gh_repo = "acme/shop"', 'owner = "alice"', 'ci_fixable_checks = []',
-        'scan_areas = []', 'env_files = "~/e"', 'secret_env_file = "~/e/s"', 'secret_env_keys = []', 'tmp_prefixes = []',
+        'env_files = "~/e"', 'secret_env_file = "~/e/s"', 'secret_env_keys = []', 'tmp_prefixes = []',
         'ci_command = "make check BASE={base}"', f'prompt_dir = "{extra.get("prompt_dir", "")}"',
         'verify_hook = ""', 'e2e_hook = ""', 'gate_hook = ""', 'nightly_hook = ""', 'gate_target = ""', 'gate_option = ""', '',
         '[repos.areas]', '', '[repos.env]', '', '[repos.prompt_notes]', *extra.get("notes", []), '', ''])
-    source = re.sub(r"(?ms)^\[\[repos\]\]\n.*?(?=^\[models\])", body, source).replace("scan = true", "scan = false")
+    source = re.sub(r"(?ms)^\[\[repos\]\]\n.*?(?=^\[models\])", body, source)
     path = tmp_path / "config.toml"
     path.write_text(source)
     (tmp_path / "bin").symlink_to(BIN)

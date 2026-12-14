@@ -56,17 +56,10 @@ paused = false
 # one repository. Optional, at least 1. Raise it only when the repositories' CI and e2e commands do
 # not collide on ports or container names. Lowering it never stops a running child.
 max_parallel = 1
-# Claude-found issues go through triage, and code scans may run.
+# Claude-found issues go through triage.
 cross_review = true
 # Spec review rounds before an issue goes to the owner; an owner answer earns one more.
 max_spec_rounds = 3
-# When there is nothing else to do, Claude scans one of a repository's scan_areas for bugs and
-# files what it finds as claude-found + needs-triage issues. Needs cross_review.
-scan = false
-# Hours between two scans.
-scan_interval_hours = 6
-# No new scan while this many claude-found issues still wait for triage.
-scan_max_waiting = 2
 
 # Optional: the resident supervisor, `python -m baton serve`, which replaces baton.timer. It reads
 # this whole file again on every loop; while the file is invalid it starts nothing.
@@ -108,8 +101,6 @@ gh_repo = "acme/app"
 owner = "acme-owner"
 # CI check names an agent may try to fix when they fail on its PR.
 ci_fixable_checks = ["test", "lint"]
-# What the code scan (scheduling.scan) reviews, one area per run: space-separated directories.
-scan_areas = ["web/src", "api"]
 # Plain env files copied into each worktree, laid out as in the repository; "" for none.
 env_files = "~/.config/baton/env-files/acme/app"
 # The secret_env_keys are read from this file for the runs that write code (dev, fix) only.
@@ -230,8 +221,8 @@ api = "api"
 
 [models]
 # Roles: dev (implement an issue), fix (answer a review or CI failure), review (review a PR),
-# spec_review (review an issue before work starts), spec (revise the issue after that review),
-# scan (look for bugs in one area). "_followup" models run the later rounds of review,
+# spec_review (review an issue before work starts), spec (revise the issue after that review).
+# "_followup" models run the later rounds of review,
 # spec_review and spec, when the first round's findings only need checking.
 #
 # Claude Code: --max-budget-usd per run, by role (Claude Code's own estimate at API prices).
@@ -241,7 +232,6 @@ budget_review = 4
 budget_screenshot_review = 4
 budget_spec_review = 3
 budget_spec = 3
-budget_scan = 3
 # How long a vendor rests when its fallback model is full too.
 busy_minutes = 30
 # Profile-driven routing (ADR 0009), one switch for every repository. "observe": every step runs its
@@ -298,9 +288,6 @@ grok = { model = "grok_default", effort = "high" }
 [models.routes.spec]
 claude = { model = "claude_strong", effort = "medium" }
 codex = { model = "codex_fast", effort = "medium" }
-
-[models.routes.scan]
-claude = { model = "claude_fast", effort = "low" }
 
 [models.routes.review_followup]
 claude = { model = "claude_fast", subagent_model = "claude_fast", effort = "low" }
@@ -366,7 +353,7 @@ codex = { model = "codex_fast", effort = "high" }
 # reviser; an optional extra such as agy may add it when its adapter supports the role.
 [vendors.claude]
 adapter = "claude"
-roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "reviser", "retrospective", "scan"]
+roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "reviser", "retrospective"]
 quota = "pool"
 cap = 0.90
 max_minutes = 150

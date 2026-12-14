@@ -212,11 +212,6 @@ def test_claude_quota_probe_alias_matches_cli_and_telemetry(runner, monkeypatch,
     assert requests == [("claude", "probe", "claude-haiku-4-5")]
 
 
-def test_codex_adapter_does_not_support_scan_role():
-    from baton import codex_cli
-    assert "scan" not in codex_cli.SUPPORTED_ROLES
-
-
 @pytest.mark.parametrize("role", ["spec_review", "spec", "review", "screenshot_review", "fix"])
 def test_short_read_mostly_claude_runs_write_five_minute_cache(runner, role):
     runner.plan(stream=claude_stream("fine\nREVIEW: pass"))
@@ -596,6 +591,7 @@ def test_a_codex_spec_review_flags_a_terminal_line_that_is_no_verdict(runner, mo
 @pytest.mark.parametrize("reply, no_verdict", [
     ("Because.\nSPEC: close completed", False),
     ("Because, with no verdict line.", True),
+    ("Because.\nSCAN: nothing to file", True),   # scan is no longer a verdict kind
 ])
 def test_a_claude_spec_review_flags_a_reply_without_an_outcome_as_no_verdict(runner, reply, no_verdict):
     runner.plan(stream=claude_stream(reply))

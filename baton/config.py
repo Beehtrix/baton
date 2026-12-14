@@ -55,9 +55,6 @@ class Scheduling:
     paused: bool
     cross_review: bool
     max_spec_rounds: int
-    scan: bool
-    scan_interval_hours: int
-    scan_max_waiting: int
     # Tick children `python -m baton serve` runs at once, across all repositories (ADR 0011).
     max_parallel: int = 1
 
@@ -71,7 +68,6 @@ class Repo:
     gh_repo: str
     owner: str
     ci_fixable_checks: tuple[str, ...]
-    scan_areas: tuple[str, ...]
     env_files: Path
     secret_env_file: Path
     secret_env_keys: tuple[str, ...]
@@ -140,7 +136,7 @@ def repo_dirs(paths, repo):
                     logs=paths.logs / slug, ctx=paths.ctx / slug, scratch=state / 'scratch')
 
 
-ROUTE_ROLES = ("dev", "fix", "review", "screenshot_review", "spec_review", "spec", "scan")
+ROUTE_ROLES = ("dev", "fix", "review", "screenshot_review", "spec_review", "spec")
 ROLE_ROUTE = {
     "dev": "dev",
     "fixer": "fix",
@@ -148,7 +144,6 @@ ROLE_ROUTE = {
     "screenshot_reviewer": "screenshot_review",
     "spec_reviewer": "spec_review",
     "reviser": "spec",
-    "scan": "scan",
 }
 ROUTE_ROLE = {route: role for role, route in ROLE_ROUTE.items()}
 # Route tiers (ADR 0009): a tiered route's own table is `standard`, `<route>_<tier>` the other tiers.
@@ -199,7 +194,6 @@ class ModelSettings:
     budget_screenshot_review: float
     budget_spec_review: float
     budget_spec: float
-    budget_scan: float
     busy_minutes: int
     tier_mode: str = "observe"   # observe: profile-driven steps run standard; live: the profile's tier
 
@@ -462,7 +456,7 @@ SECTIONS = {"paths": Paths, "scheduling": Scheduling, "models": ModelSettings,
 OPTIONAL = {"linear": Linear, "telegram": Telegram, "retrospectives": Retrospectives, "advisor": Advisor,
             "serve": Serve, "log_retention": LogRetention, "github_app": GitHubApp}
 VENDORS = frozenset(agents.ADAPTERS)
-ROLES = {"dev", "reviewer", "fixer", "screenshot_reviewer", "spec_reviewer", "reviser", "retrospective", "scan"}
+ROLES = {"dev", "reviewer", "fixer", "screenshot_reviewer", "spec_reviewer", "reviser", "retrospective"}
 MOVED_QUOTA = {
     "vendor_pool": 'declare vendors in [vendors] with quota = "pool"',
     "vendor_extra": 'declare vendors in [vendors] with quota = "extra"',
@@ -877,8 +871,6 @@ def load(path: str | Path, *, home: Path | None = None) -> Config:
         _check_repo(repo)
     if len({repo.gh_repo.lower() for repo in repos}) != len(repos):
         raise ConfigError('repos.gh_repo: each repository may be configured once')
-    if sections['scheduling'].scan and not any(repo.scan_areas for repo in repos):
-        raise ConfigError('repos.scan_areas: scanning needs at least one area')
     areas = {area for repo in repos for _, area in repo.areas} | {OTHER_AREA}
     preferences = data['preferences']
     if not isinstance(preferences, dict):
@@ -889,8 +881,6 @@ def load(path: str | Path, *, home: Path | None = None) -> Config:
         for named in ('spec_reviewer', 'screenshot_reviewer'):
             if key.startswith(named + '_'):
                 role, area = named, key[len(named) + 1:]
-        if role == "scan":
-            raise ConfigError("preferences: scan has no preference entries")
         if role not in ROLES or (key not in ROLES and area not in areas):
             raise ConfigError("preferences: unknown role or area")
         if (not isinstance(order, list) or not order or any(type(v) is not str for v in order)

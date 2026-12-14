@@ -260,9 +260,6 @@ def test_agy_reviser_without_a_spec_route_fails_naming_the_route(tmp_path):
 def test_coverage_passes_when_only_an_extra_vendor_holds_reviser(tmp_path):
     text = with_agy_reviser(full_text())
     text = text.replace(
-        'roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "reviser", "retrospective", "scan"]',
-        'roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "retrospective", "scan"]')
-    text = text.replace(
         'roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "reviser", "retrospective"]',
         'roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "retrospective"]')
     text = text.replace(

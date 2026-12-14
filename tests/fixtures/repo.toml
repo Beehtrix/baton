@@ -4,7 +4,6 @@
 gh_repo = "acme/app"
 owner = "acme-owner"
 ci_fixable_checks = ["golangci-lint", "go test", "Typecheck, lint and test", "Lint, test and build"]
-scan_areas = ["api/billing", "api/account api/entitlement", "web/src/lib web/src/services", "extension/src/background extension/src/content"]
 env_files = "~/.config/baton/env-files"
 tmp_prefixes = ["app"]
 secret_env_file = "~/.config/baton/env-files/web/.env.local"

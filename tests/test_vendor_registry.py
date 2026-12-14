@@ -68,10 +68,10 @@ def test_moved_keys_raise_config_error_naming_replacement(tmp_path, section, sni
 def test_unsupported_role_grant_raises(tmp_path):
     text = three_vendor_text().replace(
         'roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "retrospective"]\nquota = "extra"',
-        'roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "retrospective", "scan"]\nquota = "extra"',
+        'roles = ["dev", "fixer", "reviewer", "screenshot_reviewer", "spec_reviewer", "retrospective", "reviser"]\nquota = "extra"',
         1,
     )
-    with pytest.raises(config.ConfigError, match="scan"):
+    with pytest.raises(config.ConfigError, match=r"vendors\.grok\.roles: adapter grok does not support reviser"):
         config.load(write(tmp_path, text), home=tmp_path)
 
 
@@ -93,16 +93,16 @@ def test_preference_for_undeclared_or_disallowed_vendor_raises(tmp_path):
             'dev = ["grok", "codex", "claude"]', 'dev = ["grok", "claude"]')), home=tmp_path)
     with pytest.raises(config.ConfigError, match="preferences"):
         config.load(write(tmp_path, ctext.replace(
-            'reviewer = ["claude", "codex"]', 'scan = ["claude"]')), home=tmp_path)
+            'reviewer = ["claude", "codex"]', 'reviser = ["grok"]')), home=tmp_path)
 
 
 def test_route_for_role_vendor_cannot_run_raises(tmp_path):
     text = three_vendor_text().replace(
-        "[models.routes.scan]\nclaude = { model = \"claude_fast\", effort = \"low\" }\n",
-        "[models.routes.scan]\nclaude = { model = \"claude_fast\", effort = \"low\" }\n"
+        "[models.routes.spec]\nclaude = { model = \"claude_strong\", effort = \"medium\" }\n",
+        "[models.routes.spec]\nclaude = { model = \"claude_strong\", effort = \"medium\" }\n"
         "grok = { model = \"grok_default\", effort = \"high\" }\n",
     )
-    with pytest.raises(config.ConfigError, match="scan"):
+    with pytest.raises(config.ConfigError, match=r"models\.routes\.spec\.grok: vendor cannot run reviser"):
         config.load(write(tmp_path, text), home=tmp_path)
 
 

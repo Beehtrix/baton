@@ -9,28 +9,11 @@ import subprocess
 import pytest
 
 from baton import bootstrap, config, initialization, migrate, nightly, session, tick
-from conftest import full_text, issue_snapshot_pages, sh
+from conftest import SHOP_REPO, full_text, issue_snapshot_pages, sh
 
 ROOT = Path(__file__).resolve().parents[1]
 TEXT = full_text()
-SHOP = '''[[repos]]
-gh_repo = "acme/shop"
-owner = "alice"
-ci_fixable_checks = []
-scan_areas = []
-env_files = "~/shop-env"
-secret_env_file = "~/shop-env/.secrets"
-secret_env_keys = ["SHOP_API_KEY"]
-tmp_prefixes = []
-ci_command = "make check"
-prompt_dir = ""
-verify_hook = ""
-e2e_hook = ""
-gate_hook = ""
-nightly_hook = ""
-gate_target = ""
-gate_option = ""
-
+SHOP = SHOP_REPO + '''
 [repos.areas]
 web = "frontend"
 

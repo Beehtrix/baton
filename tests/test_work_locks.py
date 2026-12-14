@@ -129,19 +129,6 @@ def test_housekeeping_runs_in_one_tick_at_a_time(two, monkeypatch, busy_elsewher
     assert handled == ["acme/app"]   # repository work happens either way
 
 
-def test_a_tick_with_scanning_configured_runs_no_scan_and_takes_no_scan_lock(two, monkeypatch):
-    c, _, _, ticks = two
-    scheduling = replace(c.scheduling, scan=True, cross_review=True)
-    repos = tuple(replace(r, scan_areas=("api/billing",)) for r in c.repos)
-    configured = replace(c, scheduling=scheduling, repos=repos)
-    roles = []
-    monkeypatch.setattr(dispatch, "dispatch", lambda vendor, role, *a, **k: roles.append(role))
-    monkeypatch.setattr(tick.Tick, "work", lambda self: None)
-    assert tick.run([tick.Tick(session.create(configured, {}, repo), ()) for repo in repos]) == 0
-    assert roles == []
-    assert not (c.paths.state / "scan.lock").exists()   # never opened, so never taken
-
-
 # --- state files ---------------------------------------------------------------------------------
 def test_a_tick_still_starts_once_the_lock_files_exist(two, capsys):
     c = two[0]

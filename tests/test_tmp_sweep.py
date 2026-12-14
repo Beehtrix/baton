@@ -17,7 +17,6 @@ def test_the_timer_sweeps_every_repositorys_prefixes(tmp_path):
     text = FULL.read_text() + '\n[[repos]]\n' + '''gh_repo = "acme/shop"
 owner = "acme-owner"
 ci_fixable_checks = []
-scan_areas = []
 env_files = "~/env"
 secret_env_file = "~/env/.secrets"
 secret_env_keys = []
@@ -60,7 +59,6 @@ SECOND_REPO = '''
 gh_repo = "acme/shop"
 owner = "acme-owner"
 ci_fixable_checks = []
-scan_areas = []
 env_files = "~/env"
 secret_env_file = "~/env/.secrets"
 secret_env_keys = []

@@ -79,7 +79,7 @@ def test_an_untiered_route_and_a_missing_episode_choose_none(env, mode):
     env = live(env, mode)
     tiers.write(env, "142", {"review": {"advised": "light", "tier": "light"}})
     assert tiers.choice(env, "review", "142").source == "profile"   # review is no longer held (#746)
-    assert tiers.choice(env, "scan", "142") == tiers.NONE
+    assert tiers.choice(env, "screenshot_review", "142") == tiers.NONE
     assert tiers.choice(env, "dev", "") == tiers.NONE
 
 
@@ -114,7 +114,7 @@ def test_the_episode_is_the_issue_or_the_pr_without_one(env):
     assert tiers.step(env, "spec", "", "7") == "light"
     assert tiers.step(env, "spec", "142", "7") == "standard"
     assert tiers.step(env, "review", "", "7") == "light"   # the PR-path floor applies in the review step (#746)
-    assert tiers.step(env, "scan", "", "7") == "standard"
+    assert tiers.step(env, "screenshot_review", "", "7") == "standard"
 
 
 # --- eligibility on the tier's model ------------------------------------------------------------

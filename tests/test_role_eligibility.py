@@ -1,4 +1,5 @@
-"""Role allowlist eligibility (#103): production seams for pick, review exhaustion, analyst, scan, verify."""
+"""Role allowlist eligibility (#103): production seams for pick, review exhaustion, analyst, verify."""
+import json
 import os
 import re
 import time
@@ -70,7 +71,7 @@ def test_pick_defers_when_only_disallowed_vendor_is_free(pool_env, role, monkeyp
     assert "DEFERRED: pool no vendor can run now" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("vendor", "role"), [("grok", "review"), ("codex", "scan")])
+@pytest.mark.parametrize(("vendor", "role"), [("grok", "review"), ("grok", "reviser")])
 def test_admission_rejects_before_vendor_calls_or_state_changes(pool_env, monkeypatch, capsys, vendor, role):
     cfg = pool_env["config"]
     cfg = replace(cfg, vendors=tuple(v for v in cfg.vendors if v.id != "grok"))
@@ -88,13 +89,22 @@ def test_admission_rejects_before_vendor_calls_or_state_changes(pool_env, monkey
     assert result["rc"] == 1 and vendor in result["outcome"]
     assert agents.main(["run", "--vendor", vendor, "--role", role, "--cwd", ".", "--log",
                         "run.jsonl", "--minutes", "1"]) == 1
-    preflight = ["preflight", "--vendor", vendor]
-    if vendor == "codex":
-        preflight += ["--role", role]
-    assert agents.main(preflight) == 1
+    assert agents.main(["preflight", "--vendor", vendor]) == 1
     assert quota.main(["refresh", "grok"]) == 1
     assert "grok" in capsys.readouterr().err
     assert sorted(cfg.paths.state.glob("**/*")) == before
+
+
+def test_admission_rejects_a_declared_vendor_that_cannot_run_the_route(pool_env, monkeypatch, capsys):
+    sess = pool_env["sess"]
+    assert "grok" in sess.config.declared()
+    monkeypatch.setattr(session, "resolve", lambda value=None: sess if value is None else value)
+    monkeypatch.setattr(agents, "run", lambda *a, **k: pytest.fail("reached a vendor"))
+    result = dispatch.dispatch("grok", "spec", "prompt", "test", ".", env=sess)
+    assert result["rc"] == 1 and "cannot run reviser" in result["outcome"]
+    capsys.readouterr()
+    assert agents.main(["preflight", "--vendor", "grok", "--role", "spec"]) == 1
+    assert "cannot run reviser" in json.loads(capsys.readouterr().out)["outcome"]
 
 
 def test_pick_clears_current_when_not_role_allowed(pool_env):
@@ -239,7 +249,7 @@ def test_saved_reviewer_is_reselected_after_losing_role(gh, worktree, tmp_path, 
 ])
 def test_analyst_reserve_inherits_only_eligible_preferences(tmp_path, order, expected, filtered):
     text = full_text().replace('reviewer = ["claude", "codex"]', f'reviewer = [{order}]')
-    text = text.replace('"reviser", "retrospective"]', '"reviser"]')
+    text = re.sub(r'(?s)(\[vendors\.codex\].*?"reviser"), "retrospective"\]', r'\1]', text, count=1)
     text = re.sub(r'^model_codex = .*\n', '', text, flags=re.M)
     cfg = config.load(write_config(tmp_path, text), home=tmp_path)
     state = tmp_path / "quota-state"

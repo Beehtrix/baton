@@ -80,9 +80,8 @@ def make_env(worktree, tmp_path, monkeypatch):
     values = {"STATE": str(tmp_path / "state"), "CTX": str(tmp_path / "ctx"), "LOGS": str(tmp_path / "logs"),
               "GH_REPO": "owner/app", "OWNER": "owner", "SELF_DIR": str(BIN), "VENDOR_POOL": "claude codex",
               "CURSOR_BRANCH_RE": "^cursor/", "CURSOR_LOGIN_RE": LOGIN, "WT_ROOT": str(tmp_path / "worktrees"),
-              "REPO_DIR": str(worktree.repo), "HOME": str(tmp_path / "home"), "CROSS_REVIEW": "1", "SCAN": "1",
-              "SCAN_INTERVAL_HOURS": "6", "SCAN_MAX_WAITING": "2", "CHAIN_MAX": "2",
-              "SCAN_AREAS_TEXT": "api/billing\nweb/src/lib"}
+              "REPO_DIR": str(worktree.repo), "HOME": str(tmp_path / "home"), "CROSS_REVIEW": "1",
+              "CHAIN_MAX": "2"}
     monkeypatch.setenv("HOME", values["HOME"])   # no telegram.env: no network
     monkeypatch.setenv("LOGS", values["LOGS"])
     monkeypatch.setenv("GH_REPO", values["GH_REPO"])
