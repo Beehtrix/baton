@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0032)
+status: accepted (amended by ADR-0032)
 ---
 
 # The pipeline gates the merge, the owner gates the release

@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0032)
+status: accepted (amended by ADR-0032)
 ---
 
 # The advisor may adopt decidable spec points at the spec round limit

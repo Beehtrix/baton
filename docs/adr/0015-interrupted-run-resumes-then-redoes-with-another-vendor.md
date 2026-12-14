@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0023, ADR 0025 and ADR 0052)
+status: accepted (amended by ADR-0023, ADR-0025, ADR-0052)
 ---
 
 # An interrupted run resumes once, then redoes with another vendor

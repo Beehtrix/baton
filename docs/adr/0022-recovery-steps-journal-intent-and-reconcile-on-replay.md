@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0023, ADR 0024 and ADR 0028)
+status: accepted (amended by ADR-0023, ADR-0024, ADR-0028)
 ---
 
 # Recovery steps journal their intent and reconcile with the worktree on replay

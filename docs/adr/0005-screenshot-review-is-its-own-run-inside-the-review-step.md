@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0031)
+status: accepted (amended by ADR-0031)
 ---
 
 # Screenshot review is its own run inside the review step

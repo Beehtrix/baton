@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0026, ADR 0027 and ADR 0029)
+status: accepted (amended by ADR-0026, ADR-0027, ADR-0029)
 ---
 
 # Maintenance mode is a local flag, not an API

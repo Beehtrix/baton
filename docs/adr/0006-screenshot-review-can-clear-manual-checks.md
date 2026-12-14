@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0031)
+status: accepted (amended by ADR-0031)
 ---
 
 # The screenshot review can clear manual checks

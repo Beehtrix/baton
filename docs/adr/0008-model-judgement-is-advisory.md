@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0014, ADR 0015, ADR 0018, ADR 0019, ADR 0032, ADR 0033 and ADR 0052)
+status: accepted (amended by ADR-0014, ADR-0015, ADR-0018, ADR-0019, ADR-0032, ADR-0033, ADR-0052)
 ---
 
 # Model judgement is advisory; the runner keeps authority

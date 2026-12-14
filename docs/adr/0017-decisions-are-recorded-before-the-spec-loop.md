@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0038)
+status: accepted (amended by ADR-0038)
 ---
 
 # Decisions are recorded before the spec loop, which revises the issue

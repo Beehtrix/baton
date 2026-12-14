@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0049)
+status: accepted (amended by ADR-0049)
 ---
 
 # The quota module owns quota probing; selection only reads status-tagged readings

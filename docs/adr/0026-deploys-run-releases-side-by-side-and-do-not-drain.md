@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0030)
+status: accepted (amended by ADR-0030)
 ---
 
 # Deploys run releases side by side and do not drain

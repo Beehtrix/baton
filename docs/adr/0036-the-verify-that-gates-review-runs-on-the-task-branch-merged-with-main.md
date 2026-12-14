@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0041)
+status: accepted (amended by ADR-0041)
 ---
 
 # The verify that gates review runs on the task branch merged with main

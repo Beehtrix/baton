@@ -1,5 +1,5 @@
 ---
-status: accepted (amended by ADR 0026, ADR 0027, ADR 0034 and ADR 0042)
+status: accepted (amended by ADR-0026, ADR-0027, ADR-0034, ADR-0042)
 ---
 
 # A resident supervisor runs one tick child per repository
