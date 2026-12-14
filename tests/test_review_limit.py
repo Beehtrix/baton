@@ -97,15 +97,15 @@ def test_malformed_advice_hands_off_at_the_review_limit(advised, reason, evidenc
     assert len(advised.fixes) == 1 and len(advised.agents) == 2
 
 
-def test_a_second_limit_hands_off_without_asking_again(advised):
+def test_a_second_limit_asks_once_more_with_handoff_alone(advised):
     advised.reviews[:] = ["changes", "changes", "changes"]
-    advised.advice = [{"action": "extra_round", "reason": "fixable", "evidence": []}]
+    advised.advice = [{"action": "extra_round", "reason": "fixable", "evidence": []},
+                      {"action": "handoff", "reason": "the cap is reached", "evidence": []}]
     assert advised.run(fixer="grok") == 0
     assert len(advised.fixes) == 2 and advised.merged == [] and advised.labelled("ready-for-human")
-    assert len(advised.advice_calls) == 1
+    assert len(advised.advice_calls) == 2
     assert any("after 3 review rounds" in line for line in advised.log())
-    assert any("Advisor was not consulted" in line and "Earlier grant, Advisor (DeepSeek): fixable" in line
-               for line in advised.log())
+    assert any("Advisor (DeepSeek) chose handoff: the cap is reached" in line for line in advised.log())
 
 
 def test_restart_after_a_terminal_handoff_does_not_resume_the_spent_round(advised, monkeypatch):
@@ -147,7 +147,9 @@ def test_an_extra_round_remains_open_until_the_merge_gate_hands_off(advised, mon
 
     assert advised.run(fixer="grok") == 0
 
-    decision, outcome = advisor.read_records(resolve(advised.env))
+    records = advisor.read_records(resolve(advised.env))
+    [decision] = [r for r in records if r["kind"] == "decision" and r["point"] == "review_limit"]
+    [outcome] = [r for r in records if r["kind"] == "outcome" and r["point"] == "review_limit"]
     assert decision["executed"] == "extra_round" and outcome["result"] == "handoff"
     assert decision["decision_id"] == outcome["decision_id"]
     assert decision["episode"] == outcome["episode"]
@@ -163,7 +165,7 @@ def test_a_spent_extra_round_is_not_granted_again_after_a_pass_and_a_requeue(adv
     # The merge gate queued the PR for review again: a fresh loop gets only the normal budget.
     advised.reviews[:] = ["changes", "changes", "changes"]
     assert advised.run(fixer="grok") == 0
-    assert len(advised.fixes) == 3 and len(advised.advice_calls) == 1
+    assert len(advised.fixes) == 3 and len(advised.advice_calls) == 2   # the grant, then handoff alone at the limit
     assert advised.labelled("ready-for-human")
 
 
@@ -189,9 +191,9 @@ def test_each_recurring_review_limit_asks_again_until_the_cap(advised, monkeypat
     advised.reviews[:] = ["changes"] * 5
     advised.advice = [GRANT] * 3
     assert advised.run(fixer="grok") == 0
-    assert len(advised.advice_calls) == 3 and len(advised.agents) == 5 and len(advised.fixes) == 4
+    assert len(advised.advice_calls) == 4 and len(advised.agents) == 5 and len(advised.fixes) == 4
     assert advised.labelled("ready-for-human") and not advised.merged
-    assert any("Advisor was not consulted" in line and "extra rounds granted: 3" in line for line in advised.log())
+    assert any("Advisor (DeepSeek): no decision" in line for line in advised.log())   # the cap: handoff alone
     assert "Extra rounds at this limit: 1 granted, 2 remaining." in advised.advice_calls[1]
 
 
@@ -204,13 +206,14 @@ def test_an_advised_handoff_on_the_second_review_limit_carries_its_reason(advise
     assert any("chose handoff: same disagreement" in line for line in advised.log())
 
 
-def test_no_extra_rounds_means_no_advisor_call_at_the_review_limit(advised, monkeypatch):
+def test_no_extra_rounds_means_one_handoff_only_consultation_at_the_review_limit(advised, monkeypatch):
     allow(monkeypatch, 0)
     advised.reviews[:] = ["changes"] * 2
+    advised.advice = [{"action": "handoff", "reason": "no round may be granted", "evidence": []}]
     assert advised.run(fixer="grok") == 0
-    assert advised.advice_calls == [] and advised.labelled("ready-for-human")
-    [line] = [line for line in advised.log() if "Advisor was not consulted" in line]
-    assert "extra rounds granted: 0" in line and "Earlier" not in line
+    assert len(advised.advice_calls) == 1 and advised.labelled("ready-for-human")
+    assert not any("Advisor was not consulted" in line for line in advised.log())
+    assert any("chose handoff: no round may be granted" in line for line in advised.log())
 
 
 def test_a_lowered_repository_cap_hands_off_and_reports_the_grants_spent(advised, monkeypatch):
@@ -282,9 +285,9 @@ def test_a_requeue_runs_the_normal_rounds_and_counts_the_earlier_grant(advised, 
     advised.advice = [GRANT]
     assert advised.run(fixer="grok") == 0
     # The fresh loop: rounds 1 and 2, the second (and last) grant, round 3, then the cap.
-    assert not advised.reviews and len(advised.advice_calls) == 2 and advised.labelled("ready-for-human")
+    assert not advised.reviews and len(advised.advice_calls) == 3 and advised.labelled("ready-for-human")
     assert "Extra rounds at this limit: 1 granted, 1 remaining." in advised.advice_calls[1]
-    assert any("extra rounds granted: 2" in line for line in advised.log())
+    assert any("Advisor (DeepSeek): no decision" in line for line in advised.log())   # the cap: handoff alone
 
 
 def test_the_limit_snapshot_labels_the_screenshot_must_fix_with_its_round(advised):
@@ -327,13 +330,13 @@ def test_a_failed_extra_round_does_not_extend_the_next_review_episode(advised, f
     assert advised.run(fixer="grok") == 0
     assert not advised.checkpoint() and not advised.merged
     assert len(advised.fixes) == 2
-    assert len(advised.advice_calls) == (1 if failure == "fix" else 2)
+    assert len(advised.advice_calls) == 2   # the grant, then the stop that ended it
 
     advised.review_text = "A different issue after the owner resumed review"
     advised.reviews[:] = ["changes", "changes", "changes"]
     advised.advice = [{"action": "handoff", "reason": "needs the owner", "evidence": []}]
     assert advised.run(fixer="grok") == 0
-    assert len(advised.advice_calls) == (2 if failure == "fix" else 3)
+    assert len(advised.advice_calls) == 3
     assert len(advised.fixes) == 3 and advised.labelled("ready-for-human")
 
 
@@ -354,8 +357,11 @@ def test_an_unhandled_fix_failure_hands_off_once_and_closes_the_decision(advised
     assert reasons[-1] == "fix_run_unfinished" and reasons.count("fix_run_unfinished") == 1
     assert advised.labelled("ready-for-human")
     assert len([line for line in advised.log() if f"PR #{PR} needs you" in line]) == 1
-    decision, outcome = advisor.read_records(resolve(advised.env))
-    assert outcome["result"] == "handoff" and outcome["decision_id"] == decision["decision_id"]
+    records = advisor.read_records(resolve(advised.env))
+    decisions = [r for r in records if r["kind"] == "decision"]
+    outcomes = {r["decision_id"]: r["result"] for r in records if r["kind"] == "outcome"}
+    assert [d["point"] for d in decisions] == ["review_limit", "fix_run_unfinished"]
+    assert [outcomes[d["decision_id"]] for d in decisions] == ["handoff", "handoff"]
 
 
 def test_an_advised_handoff_says_why(advised):

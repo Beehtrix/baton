@@ -389,7 +389,8 @@ def test_the_limit_advisor_sees_the_issue_body_on_a_resumed_post(advised, monkey
     defers(advised.run, monkeypatch, unavailable)
     clock["now"] = 1_060
     assert advised.run() is False
-    snapshot, = advised.advice_calls
+    snapshot, *later = advised.advice_calls   # a granted round reaches the cap: one more call, handoff alone
+    assert len(later) == (1 if action == "extra_round" else 0)
     assert advised.gh.body.strip().splitlines()[0] in snapshot
     assert len(advised.runs) == (7 if action == "extra_round" else 5)
     assert "ready-for-human" in advised.gh.labels

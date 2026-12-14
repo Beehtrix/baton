@@ -997,10 +997,11 @@ def advised(loop, monkeypatch):
     from baton.config import Advisor
     monkeypatch.setenv(advisor.KEY, "sk-" + "t" * 24)   # built, so no scanner reads a key
     monkeypatch.setattr(advisor, "settings", lambda env: Advisor(env_file=None, backend_order=("deepseek",), mode="live"))
-    loop.advice, loop.advice_calls = [], []
+    loop.advice, loop.advice_calls, loop.advice_actions = [], [], []
 
     def call(cfg, key, snapshot, actions, **_):
         loop.advice_calls.append(snapshot)
+        loop.advice_actions.append(tuple(actions))
         return loop.advice.pop(0), {}
     monkeypatch.setattr(advisor, "call_deepseek", call)
     real_view = review.pr_helpers.view

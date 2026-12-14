@@ -858,17 +858,31 @@ def test_a_failed_reject_note_still_labels_and_notifies(loop, spec_handoffs):
     assert f"#{N}: could not post the reject note" in loop.log()
 
 
-def test_a_live_spec_reject_makes_no_provider_call_and_one_handoff(loop, spec_handoffs, monkeypatch):
-    from baton import advisor
+@pytest.mark.parametrize("record_posts", [True, False], ids=["record-posts", "record-post-fails"])
+def test_a_live_spec_reject_makes_one_provider_call_and_one_handoff(loop, monkeypatch, record_posts):
+    from baton import advisor, handoff
     from baton.config import Advisor
-    calls = []
+    calls, told = [], []
     monkeypatch.setenv(advisor.KEY, "sk-" + "s" * 24)
     monkeypatch.setattr(advisor, "settings", lambda env: Advisor(env_file=None, backend_order=("deepseek",), mode="live"))
     monkeypatch.setattr(advisor, "call_deepseek", lambda *a, **k: calls.append(1) or ({}, {}))
+    monkeypatch.setattr(spec.notify, "notify", lambda title, text="": told.append((title, text)))
+    if not record_posts:
+        real_post = handoff.post_body
+        monkeypatch.setattr(handoff, "post_body",
+                            lambda env_, number, body, **k: False if "Advisor record" in body else real_post(env_, number, body, **k))
     loop.script = [{"rc": 0, "status": "success", "outcome": "SPEC: reject", "reply": "no\nSPEC: reject", "model": "", "defer": ""}]
     assert loop.run() is False
-    assert calls == []
-    spec_handoffs("spec_rejected")                            # exactly one handoff, with its reason
+    assert calls == [1]                                       # one consultation for the stop (ADR 0032)
+    assert "ready-for-human" in loop.gh.labels and "agent-wip" not in loop.gh.labels
+    [note] = loop.gh.posted("<!-- baton-note")
+    records = loop.gh.posted("<!-- baton-handoff reason=spec_rejected")
+    bodies = [c["body"] for c in loop.gh.comments]
+    assert len(records) == (1 if record_posts else 0)
+    if record_posts:   # the rejection comes first, then the advisor's record, which carries the reason marker
+        assert "Advisor" in records[0] and bodies.index(note) < bodies.index(records[0])
+    owner = [text for title, text in told if title == f"#{N}: spec needs you"]
+    assert len(owner) == 1 and "Advisor" in owner[0]          # the owner is told with the advisor's record either way
 
 
 def test_a_failed_review_run_is_a_handoff(loop):

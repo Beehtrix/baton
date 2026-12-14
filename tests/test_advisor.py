@@ -441,31 +441,32 @@ def run_failed(adv, monkeypatch):
                                             observed_actions=("retry_step",))
 
 
-def test_a_used_recovery_is_quoted_as_earlier_not_as_a_new_choice(adv, run_failed):
-    adv.replies = [{"action": "retry_step", "reason": "the run was cut off", "evidence": []}]
+def test_a_used_recovery_gets_a_fresh_consultation_with_handoff_alone(adv, run_failed):
+    adv.replies = [{"action": "retry_step", "reason": "the run was cut off", "evidence": []},
+                   {"action": "handoff", "reason": "failed again", "evidence": []}]
     assert run_failed("first").action == "retry_step" and adv.records()[0]["executed"] == "retry_step"
-    assert run_failed("second").action == "handoff" and len(adv.calls) == 1
+    assert run_failed("second").action == "handoff" and len(adv.calls) == 2
+    assert adv.calls[1]["actions"] == ("handoff",)
     [(_, text)] = adv.notes
-    assert text.endswith(" Advisor was not consulted: a recovery was already used in this episode."
-                         " Earlier decision, Advisor (DeepSeek): retry_step: the run was cut off.")
-    assert "chose" not in text
+    assert text.endswith(" Advisor (DeepSeek) chose handoff: failed again.")
+    assert adv.records()[1]["actions"] == ["handoff"] and adv.records()[1]["reason"] == "failed again"
 
 
-def test_a_grant_file_alone_says_the_advisor_was_not_consulted(adv, run_failed):
+def test_a_grant_file_alone_gets_a_fresh_consultation_with_handoff_alone(adv, run_failed):
     path = advisor.grant_path(adv.env, "review_run_failed", 47)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("d1\n")
-    assert run_failed("s").action == "handoff" and adv.calls == []
+    adv.replies = [{"action": "handoff", "reason": "nothing left", "evidence": []}]
+    assert run_failed("s").action == "handoff" and [c["actions"] for c in adv.calls] == [("handoff",)]
     [(_, text)] = adv.notes
-    assert text.endswith(" Advisor was not consulted: a recovery was already granted in this episode.")
-    assert "no decision" not in text
+    assert text.endswith(" Advisor (DeepSeek) chose handoff: nothing left.")
 
 
-def test_a_duplicate_snapshot_keeps_its_note(adv, run_failed):
+def test_a_decision_that_already_chose_handoff_is_published_without_a_second_call(adv, run_failed):
     adv.replies = [{"action": "handoff", "reason": "needs the owner", "evidence": []}]
     advisor.advise(adv.env, "review_run_failed", 47, "same", ("retry_step",), task_kind="pr")
     assert run_failed("same").action == "handoff" and len(adv.calls) == 1
-    assert adv.notes[-1][1].endswith(" Advisor (DeepSeek) chose handoff: needs the owner (duplicate snapshot).")
+    assert adv.notes[-1][1].endswith(" Advisor (DeepSeek) chose handoff: needs the owner.")
 
 
 def test_unreadable_advisor_state_keeps_its_note(adv, run_failed, monkeypatch):

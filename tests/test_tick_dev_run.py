@@ -455,7 +455,8 @@ def test_main_broken_observes_the_comparison_before_handoff_without_a_retry_gran
     assert len(run.calls) == 1 and not advised_dev.gh.ran("pr", "create") and not advised_dev.gh.ran("issue", "create")
     note = "No base-failure issue was filed: no confirmed issue number."
     posted = advised_dev.gh.ran("issue", "comment", "300")
-    assert posted and all(run.comparison.sha in " ".join(c) and note in " ".join(c) for c in posted)
+    failure, record = posted   # the verification failure, then the advisor record
+    assert run.comparison.sha in " ".join(failure) and note in " ".join(failure) and "Advisor" in body_of(record)
     notice = run.seen["notices"][-1][1]
     assert run.evidence in notice and note in notice
     decision, = [record for record in advisor.read_records(run.tick.env)
@@ -467,7 +468,8 @@ def test_main_broken_observes_the_comparison_before_handoff_without_a_retry_gran
 def test_a_long_verification_failure_keeps_the_base_issue_sentence_in_the_issue_comment(advised_dev, monkeypatch):
     run = main_broken_dev(advised_dev, monkeypatch, over_cap=True)
     note = "No base-failure issue was filed: no confirmed issue number."
-    comment, = advised_dev.gh.ran("issue", "comment", "300")
+    comment, record = advised_dev.gh.ran("issue", "comment", "300")
+    assert "Advisor" in body_of(record)
     detail = body_of(comment).split("Nothing was pushed.\n\n", 1)[1]
     assert detail.endswith(note) and len(detail) <= dev.REPLY_CAP
     assert run.evidence in detail and "x" * dev.REPLY_CAP not in detail
@@ -485,7 +487,7 @@ def test_a_partial_dev_description_gets_one_recovery_then_hands_off_without_a_pu
     advised_dev.script = [implements(body=body), implements(body=body, commit=False)]
     t, rc = advised_dev.go()
     assert rc == 80 and _reasons(seen) == ["dev_task_invalid"]
-    assert len(advised_dev.runs) == 2 and len(advised_dev.advice_calls) == 1
+    assert len(advised_dev.runs) == 2 and len(advised_dev.advice_calls) == 2
     assert "a dev PR must be complete; answer RESULT: too-large" in advised_dev.runs[1]["prompt"]
     assert not advised_dev.gh.ran("pr", "create") and not advised_dev.gh.ran("pr", "edit")
     assert "agent/issue-300" not in remote_heads(advised_dev)

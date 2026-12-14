@@ -375,7 +375,8 @@ def test_a_restart_after_the_retry_was_dispatched_hands_off_instead_of_dispatchi
     monkeypatch.setattr(fix.Runner, "handoff", lambda self, pr, reason, *a, **k: reasons.append(reason) or handoff(self, pr, reason, *a, **k))
     assert advised_fix.fix()["rc"] == 1 and advised_fix.labelled()
     assert reasons == ["fix_run_failed"]
-    assert len(advised_fix.agent_calls) == 2 and len(advised_fix.advice_calls) == 1
+    assert len(advised_fix.agent_calls) == 2 and len(advised_fix.advice_calls) == 2
+    assert advised_fix.advice_calls[1][1] == ("handoff",)   # the spent retry: a fresh stop, handoff alone
 
 
 def test_a_restart_after_a_verify_retry_dispatched_hands_off_with_the_saved_reason(advised_fix, monkeypatch):
@@ -515,25 +516,31 @@ def test_a_live_verify_retry_rechecks_within_the_same_budget(advised_fix):
     assert advised_fix.advice_calls[0][1] == ("handoff", "retry_step")
 
 
-def test_a_live_verify_retry_still_red_hands_off_without_a_fresh_budget(advised_fix):
+def red_verify_fix(advised_fix, action, reason):
+    """A fix whose verification stays red for three agent runs, with the advisor choosing ACTION once."""
     advised_fix.verify_script("lint broke")
-    advised_fix.advice = [{"action": "retry_step", "reason": "flaky local check",
-                           "evidence": ["Decision point: fix_verify_failed"]}]
+    advised_fix.advice = [{"action": action, "reason": reason, "evidence": ["Decision point: fix_verify_failed"]}]
     advised_fix.agent({"commit": True, "reply": "RESULT: fixed"},
                       {"outcome": "RESULT: fixed", "commit": True},
                       {"outcome": "RESULT: fixed", "commit": True})
-    assert advised_fix.fix()["rc"] == 1 and advised_fix.labelled()
-    assert len(advised_fix.agent_calls) == 3 and len(advised_fix.advice_calls) == 1
+    return advised_fix.fix()
+
+
+def test_a_live_verify_retry_still_red_hands_off_without_a_fresh_budget(advised_fix):
+    assert red_verify_fix(advised_fix, "retry_step", "flaky local check")["rc"] == 1 and advised_fix.labelled()
+    assert len(advised_fix.agent_calls) == 3 and len(advised_fix.advice_calls) == 2
+    assert advised_fix.advice_calls[1][1] == ("handoff",)
 
 
 def assert_only_the_verify_failure_explains(run):
-    """One `fix_verify_failed` hand-off: the caller's comment, then the labels, and no hand-off comment."""
-    order = ["explained" if c[:2] == ["pr", "comment"] and "baton-verify-failed" in c[c.index("--body") + 1] else "labelled"
-             for c in run.fake_gh.calls()
-             if (c[:2] == ["pr", "comment"] and "baton-verify-failed" in c[c.index("--body") + 1])
-             or (c[:2] == ["pr", "edit"] and "ready-for-human" in c)]
-    assert order == ["explained", "labelled"]
-    assert not any("baton-handoff" in arg for c in run.fake_gh.calls() for arg in c)
+    """One `fix_verify_failed` hand-off: the caller's comment, then the advisor's record as its own comment
+    with the hand-off marker, then the labels."""
+    def kind(c):
+        body = c[c.index("--body") + 1] if c[:2] == ["pr", "comment"] else ""
+        return ("explained" if "baton-verify-failed" in body else "recorded" if "baton-handoff" in body
+                else "labelled" if c[:2] == ["pr", "edit"] and "ready-for-human" in c else "")
+    order = [name for name in map(kind, run.fake_gh.calls()) if name]
+    assert order == ["explained", "recorded", "labelled"]
     assert any("Reason fix_verify_failed" in line for line in run.runner_log() + run.notified)
 
 
@@ -585,13 +592,7 @@ def test_a_resumed_verification_still_red_comments_only_the_failure(verify_hando
 
 
 def test_a_live_handoff_advice_at_fix_verify_hands_off(advised_fix):
-    advised_fix.verify_script("lint broke")
-    advised_fix.advice = [{"action": "handoff", "reason": "needs a human",
-                           "evidence": ["Decision point: fix_verify_failed"]}]
-    advised_fix.agent({"commit": True, "reply": "RESULT: fixed"},
-                      {"outcome": "RESULT: fixed", "commit": True},
-                      {"outcome": "RESULT: fixed", "commit": True})
-    assert advised_fix.fix()["rc"] == 1 and advised_fix.labelled()
+    assert red_verify_fix(advised_fix, "handoff", "needs a human")["rc"] == 1 and advised_fix.labelled()
     assert len(advised_fix.agent_calls) == 3 and len(advised_fix.advice_calls) == 1
 
 

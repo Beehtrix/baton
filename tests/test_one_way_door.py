@@ -312,7 +312,7 @@ def test_a_long_question_and_many_matches_keep_the_options_in_the_comment(adv, w
 
 def test_a_capped_live_stop_records_the_door(adv, world):
     settings(adv)
-    adv.replies = [EXTRA]
+    adv.replies = [EXTRA, {"action": "handoff", "reason": "the cap is reached", "evidence": []}]
     world.grant_file.parent.mkdir(parents=True, exist_ok=True)
     stop(adv, world, grant_round="1")
     world.grant_file.unlink(missing_ok=True)
@@ -320,12 +320,12 @@ def test_a_capped_live_stop_records_the_door(adv, world):
     result = stop(adv, world, grant_round="3")
     assert result.action == "handoff" and result.handed_off
     [refusal] = [r for r in decisions(adv) if "data review point" in r.get("one_way_door", "")]
-    assert refusal["advised"] == "extra_round" and refusal["reason"] == "only tests are missing"
-    assert refusal["question"] == "Round limit reached."
+    assert refusal["advised"] == "handoff" and refusal["reason"] == "the cap is reached"
+    assert refusal["actions"] == ["handoff"] and refusal["question"] == "Round limit reached."
     [comment] = world.posted
-    assert "Earlier grant, Advisor (DeepSeek): extra_round: only tests are missing." in comment
+    assert "Advisor (DeepSeek) chose handoff: the cap is reached" in comment
     assert "One-way door: PR #47 has an open data review point." in comment
-    assert "Options: extra_round, handoff." in comment
+    assert "Options: handoff." in comment
     assert result.decision.one_way_door == "PR #47 has an open data review point"
 
 

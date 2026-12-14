@@ -668,7 +668,7 @@ DECISIONS = ("### Decisions for the owner\n"
 
 
 @pytest.mark.parametrize("reply", [DECISIONS, DECISIONS + "\n" + QUESTIONS], ids=["alone", "with-questions"])
-def test_a_decisions_heading_hands_off_without_the_advisor(advised, monkeypatch, reply):
+def test_a_decisions_heading_asks_the_advisor_for_the_handoff_only(advised, monkeypatch, reply):
     advised.gh.body = f"Goal\n{EXCERPT}\n"
     advised.script = [CHANGES, reviser(reply, outcome="SPEC: human")]
     advised.advice = advice(grounded())
@@ -677,7 +677,8 @@ def test_a_decisions_heading_hands_off_without_the_advisor(advised, monkeypatch,
     monkeypatch.setattr(spec.notify, "notify", lambda title, text="": notes.append(text))
     assert advised.run() is False
     assert "ready-for-human" in advised.gh.labels
-    assert advised.advice_calls == [] and len(advised.advice) == 1
+    [asked] = advised.advice_calls   # the stop's one consultation: a minimal snapshot, handoff alone
+    assert asked.startswith("Task: issue #516\nStop reason: spec_questions\n")
     assert not advised.gh.posted("<!-- baton-advisor-answer")
     assert [r["role"] for r in advised.runs] == ["spec_review", "spec"]
     handoff = " ".join(" ".join(notes).split())
@@ -1030,7 +1031,7 @@ def test_restart_reconciles_a_saved_advisor_answer_intent(advised, monkeypatch, 
     assert len(advised.runs) == 4
     if config_changed:
         assert "ready-for-human" in advised.gh.labels
-        assert len(advised.advice_calls) == 1
+        assert len(advised.advice_calls) == 2   # the answer, then the stop with handoff alone
     else:
         assert advised.gh.posted("<!-- baton-verdict: accept")
 
@@ -1259,7 +1260,7 @@ def test_an_adr_head_that_moves_during_the_advisor_call_hands_off(advised, monke
     assert "ready-for-human" in advised.gh.labels
 
 
-def test_an_exhausted_round_budget_asks_no_advisor(advised, monkeypatch):
+def test_an_exhausted_round_budget_asks_the_advisor_for_the_handoff_only(advised, monkeypatch):
     advised.gh.body = f"Goal\n{EXCERPT}\n"
     advised.script = [CHANGES, reviser(QUESTIONS, outcome="SPEC: human")]
     advised.advice = advice(grounded())
@@ -1271,7 +1272,7 @@ def test_an_exhausted_round_budget_asks_no_advisor(advised, monkeypatch):
 
     monkeypatch.setattr(spec.Spec, "comment_post_binding", at_budget)
     assert advised.run() is False
-    assert advised.advice_calls == [] and not advised.gh.posted("<!-- baton-advisor-answer")
+    assert len(advised.advice_calls) == 1 and not advised.gh.posted("<!-- baton-advisor-answer")
     assert "ready-for-human" in advised.gh.labels
 
 

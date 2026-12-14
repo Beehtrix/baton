@@ -5,10 +5,12 @@ the reason against the code table, applies the rule or advisor action for that r
 terminal handoff performs the label change, telemetry and notification. Callers keep their own
 label removals and stop semantics. Grok triage and after-merge tracker issues stay outside.
 
-Category-1 reasons never call the advisor. After `pr.gh`'s per-call backoff, a recognized
-transient failure schedules at most two later attempts (due after 60s then 300s). The attempt is
-consumed before it runs so a restart cannot reset the budget. Permanent failures and exhaustion
-hand off. Deferrals yield the tick without sleeping (#151).
+After `pr.gh`'s per-call backoff, a recognized transient failure of a category-1 reason schedules at
+most two later attempts (due after 60s then 300s). The attempt is consumed before it runs so a restart
+cannot reset the budget. Permanent failures and exhaustion hand off. Deferrals yield the tick without
+sleeping (#151). Every hand-off then consults the advisor once for its stop, with the recoveries the
+caller offers or `handoff` alone, and publishes its record; one second interruption of the dev redo is
+the single exception (ADR 0032, ADR 0015).
 """
 import hashlib
 import json
@@ -19,7 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from . import advisor, agents, names, notify, pr_contract, recovery, statefile
+from . import advisor, agents, names, notify, pr_contract, recovery, recovery_step, statefile
 from . import pr as pr_helpers
 from .common import MODEL_FIELD, parse_role_header
 from .quota import atomic_json
@@ -793,9 +795,10 @@ def ready_pending_path(env, number):
     return Path(env.dirs.state, f"{READY_PENDING}{number}")
 
 
-def _write_ready_pending(env, number, attempts=0):
+def _write_ready_pending(env, number, attempts=0, comments=()):
+    """COMMENTS are hand-off comments that did not land: the retry posts them before the label (ADR 0032)."""
     try:
-        atomic_json(ready_pending_path(env, number), {"attempts": attempts})
+        atomic_json(ready_pending_path(env, number), {"attempts": attempts, "comments": list(comments)})
     except OSError as exc:
         notify.log(f"could not save {READY_PENDING}{number}: {exc}")
 
@@ -807,24 +810,31 @@ def retry_ready_labels(env):
         number = path.name.removeprefix(READY_PENDING)
         if not number.isdecimal():
             continue
+        comments = []
         try:
-            attempts = int(json.loads(path.read_text())["attempts"])
-        except (OSError, ValueError, KeyError, TypeError):
+            saved = json.loads(path.read_text())
+            attempts = int(saved["attempts"])
+            comments = [body for body in saved.get("comments") or () if isinstance(body, str)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             attempts = 0
-        result = label_ready(env, "pr", number)
-        if result.returncode == 0:
+        unposted = [body for body in comments if not post_body(env, number, body, anywhere=True)]
+        result = None if unposted else label_ready(env, "pr", number)
+        if result is not None and result.returncode == 0:
             path.unlink(missing_ok=True)
+            advisor.clear_item_published(env, number)   # the stop is over: its kept record is not for a later one
             notify.log(f"PR #{number}: ready-for-human applied after an earlier failure")
             continue
         attempts += 1
         if attempts >= READY_TICKS:
-            notify.log(f"PR #{number}: ready-for-human could not be applied after {attempts} ticks{pr_helpers.why(result)}")
+            notify.log(f"PR #{number}: ready-for-human could not be applied after {attempts} ticks"
+                       f"{pr_helpers.why(result) if result is not None else ' (the hand-off comment did not post)'}")
             notify.notify(f"PR #{number} needs you",
                           f"baton handed this PR off but could not add {READY} after {attempts} ticks. "
                           "Label it by hand.")
             path.unlink(missing_ok=True)
+            advisor.clear_item_published(env, number)
         else:
-            _write_ready_pending(env, number, attempts)
+            _write_ready_pending(env, number, attempts, unposted)
 
 
 COMMENT_CAP = 1500   # for the why text and for the advisor note, each
@@ -988,7 +998,7 @@ def handed_off_marker(comments, owner):
     return found
 
 
-def _post_reason(env, reason, entry, *, kind, number, why, decision, head=""):
+def _post_reason(env, reason, entry, *, kind, number, why, decision, head="", unposted=None):
     """Comment why NUMBER is handed to the owner (#391). Never blocks the handoff. True when the comment
     is up (or was already the last one), False when it could not be read or posted."""
     parts = [f"Handed to the owner: `{reason}` (category {entry.category}).", _sanitize(env, why)]
@@ -996,7 +1006,10 @@ def _post_reason(env, reason, entry, *, kind, number, why, decision, head=""):
         parts.append(_sanitize(env, advisor.handoff_note(decision)))
     parts.append(f"Next: {_owner_action(env, reason, kind, number)}")
     body = "\n\n".join([f"{marker_line(reason, head)}\n{parts[0]}", *filter(None, parts[1:])])
-    return post_body(env, number, body, kind=kind)
+    posted = post_body(env, number, body, kind=kind)
+    if not posted and unposted is not None:
+        unposted.append(body)
+    return posted
 
 
 def post_body(env, number, body, *, kind="pr", anywhere=False):
@@ -1045,17 +1058,19 @@ def post_body(env, number, body, *, kind="pr", anywhere=False):
 
 
 def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, item, episode,
-            after_labels, decision=None, before_labels=None, required=False, head="", evidence=None):
+            after_labels, decision=None, before_labels=None, required=False, head="", door=None, evidence=None):
     """The one terminal handoff: outcomes, labels, telemetry, notify, log. REQUIRED posts the
-    one-way-door comment before a caller's before_labels callback. A failed post is logged and
+    one-way-door comment, after a caller's before_labels callback has explained the stop. DOOR is the
+    door's (why, options), kept with the decision when the label write fails. A failed post is logged and
     the hand-off still completes: a one-way door reaches the owner either way. With EVIDENCE the
     advisor's note keeps its status and drops its reason, which can repeat worker output, and the
     notification ends with the log tail (#920)."""
     if decision and evidence:
         decision = replace(decision, reason="")
-    if required:
+    unposted = []   # hand-off comments that did not land: the PR's label retry posts them first
+    if required and not before_labels:
         _post_reason(env, reason, entry, kind=kind, number=number,
-                     why=text() if callable(text) else text, decision=decision, head=head)
+                     why=text() if callable(text) else text, decision=decision, head=head, unposted=unposted)
     def clear_handoff_episode():
         clear_episode(env, episode, item or number)
         recovery.clear_episode(env, episode)
@@ -1077,13 +1092,28 @@ def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, ite
     # The comment that explains the handoff goes up before the label; a caller's own replaces ours.
     if before_labels:
         before_labels()
+        if required:   # the caller's comment came first: the question and its options follow as the record
+            _post_reason(env, reason, entry, kind=kind, number=number,
+                         why=text() if callable(text) else text, decision=decision, head=head, unposted=unposted)
+        note = _sanitize(env, advisor.handoff_note(decision)) if decision and not required else ""
+        if note:   # the caller's comment stays whole; the advisor's record is its own comment
+            record = f"{marker_line(reason, head)}\nAdvisor record for `{reason}`: {note}"
+            if not post_body(env, number, record, kind=kind):
+                unposted.append(record)
     elif not required:
         _post_reason(env, reason, entry, kind=kind, number=number, why=text() if callable(text) else text,
-                     decision=decision, head=head)
+                     decision=decision, head=head, unposted=unposted)
+    if kind == "pr" and unposted:
+        _write_ready_pending(env, number, comments=unposted)
     result = label_ready(env, kind, number, remove=remove)
+    if getattr(result, "returncode", 0) != 0:   # a later tick repeats the write, and publishes this record again
+        if decision:
+            advisor.save_published(env, reason, item or number, decision, door)
+    else:
+        advisor.clear_published(env, reason, item or number)
     if finishing_spec_review and result.returncode == 0:
         clear_handoff_episode()
-    if kind == "pr" and result.returncode == 0:
+    if kind == "pr" and result.returncode == 0 and not unposted:
         ready_pending_path(env, number).unlink(missing_ok=True)
     if after_labels:
         after_labels(result)
@@ -1142,12 +1172,28 @@ def _category1(env, reason, *, item, episode, transient, continuation, resume):
 
 
 def _mode(env, entry):
-    """The effective advisor mode at a stop: the global mode after the reason's cap, off when disabled."""
-    return capped_mode(advisor.settings(env).mode if advisor.enabled(env) else "off", entry.mode)
+    """The effective advisor mode at a stop: the global mode after the reason's cap, off when disabled.
+    A reason whose point mode is `direct` or `rule` has no cap: it takes the repository's mode (ADR 0032)."""
+    configured = advisor.settings(env).mode if advisor.enabled(env) else "off"
+    return capped_mode(configured, entry.mode) if entry.mode in RANK else configured
 
 
-def _live(env, entry):
-    return _mode(env, entry) == "live"
+def _second_interruption(env, issue):
+    """True at the hand-off after the redo with the alternate vendor was interrupted too (ADR 0015 step 4):
+    two vendors interrupted and the last interrupted run final. A failed discard of the first run is
+    final too, with one vendor, so it is an ordinary stop. An unreadable record is an ordinary stop."""
+    try:
+        record = recovery_step.Interruptions(Path(str(env.dirs.state), f"dev-interrupted-{issue}.json"))
+    except recovery_step.Handoff:
+        return False
+    interrupted = [run for run in record.runs if run.get("kind") == "interrupted"]
+    return len(record.vendors()) >= 2 and bool(interrupted) and bool(interrupted[-1].get("final"))
+
+
+def _minimal_snapshot(env, reason, kind, number, title, text):
+    """The bounded snapshot of a stop whose caller passes none: what the runner already posts."""
+    return "\n".join((f"Task: {kind} #{number}", f"Stop reason: {reason}", f"Title: {_sanitize(env, title)}",
+                      f"Hand-off text: {_sanitize(env, text() if callable(text) else text)}"))
 
 
 DOOR_CLASSES =("security", "payments", "data", "decision")
@@ -1305,7 +1351,7 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
                              f"Options: {', '.join(options)}.")
         return _finish(env, reason, entry, kind=kind, number=number, title=title, text=asked, hooks=hooks,
                        remove=remove, item=item, episode=episode, after_labels=after_labels,
-                       decision=decision, before_labels=before_labels, required=bool(door), head=head,
+                       decision=decision, before_labels=before_labels, required=bool(door), head=head, door=door,
                        evidence=evidence)
 
     if reason in RETRY_REASONS:
@@ -1315,37 +1361,50 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
         if scheduled is not None:
             return scheduled
 
-    # Callers that have not opted in keep today's handoff. Observation always passes the
-    # actions the current evidence supports; live worker/investigation retries do the same
-    # once wired. The #17 round limits still offer extra_round without that opt-in.
-    if entry.category in (1, 4) or not entry.actions:
+    # Every hand-off consults the advisor once for its stop (ADR 0032), with the recoveries the caller's
+    # evidence supports or HANDOFF alone. Rules ran first above. The one exception is the redo with the
+    # alternate vendor interrupted too (ADR 0015 step 4).
+    key = str(item or number)
+    if reason == "dev_run_failed" and _second_interruption(env, key):
         return finish()
-    # A one-way door already decided and recorded (by a fallback call, or before an interruption) is
-    # repeated before any recovery is evaluated again: its refusal is never asked or resumed twice.
-    replay = advisor.pending_door(env, reason, number, kind) if _live(env, entry) else None
-    if replay:
-        return finish(replay[0], (replay[2], replay[1]))
-    if observed_actions is not None:
+    mode = _mode(env, entry)
+    if fallback and reason in RETRY_REASONS:   # exhausted: the caller's own hand-off consults for the stop
+        return finish()
+    kept = None if fallback or mode == "off" else advisor.published(env, reason, key)
+    if kept:   # the label write of this hand-off failed: publish the same record, consult no more
+        return finish(*kept)
+    standalone = entry.category in (1, 4) or not entry.actions
+    if standalone:
+        offered = ()
+    elif observed_actions is not None:
         offered = tuple(a for a in entry.actions if a in observed_actions)
-        if not offered and entry.mode != "observe":
-            return finish()
     elif entry.mode == "live" and "extra_round" in entry.actions:
         offered = ("extra_round",)
     else:
-        return finish(advisor.saved_attempt(env, reason, number, kind))
-    mode = _mode(env, entry)
+        offered = ()
     if mode == "off":
-        return finish(advisor.saved_attempt(env, reason, number, kind))
+        earlier = offered or (observed_actions is None and not standalone)
+        return finish(advisor.saved_attempt(env, reason, number, kind) if earlier else None)
+    # A one-way door already decided and recorded (by a fallback call, or before an interruption) is
+    # repeated before any recovery is evaluated again: its refusal is never asked or resumed twice.
+    replay = advisor.pending_door(env, reason, number, kind) if mode == "live" else None
+    if replay:
+        return finish(replay[0], (replay[2], replay[1]))
+    # The same stop again (a publishing call after a fallback call that already settled it) never consults twice.
+    same = advisor.same_stop(env, reason, number, kind) if mode == "live" else None
+    if same:
+        return finish(same)
     door = one_way_door(env, kind, number)
     typed = entry.mode == "observe" or any(action not in advisor.GRANTING for action in offered)
-    decision = advisor.advise(env, reason, number, snapshot, offered, task_kind=kind,
-                             revalidate=revalidate, rule=HANDOFF, mode=mode,
+    decision = advisor.advise(env, reason, number, snapshot or _minimal_snapshot(env, reason, kind, number, title, text),
+                             offered, task_kind=kind,
+                             revalidate=revalidate, rule=HANDOFF, mode=mode, terminal=not offered, spent_handoff=True,
                              category=entry.category if typed else None, grant_round=grant_round, fields=fields,
                              loop_facts=loop_facts, facts=facts, one_way=door,
                              question=_sanitize(env, text() if callable(text) else text) if (door or mode == "live") else "")
     effective_door = door or decision.one_way_door
     if effective_door and mode == "live":
-        return finish(decision, (effective_door, tuple(dict.fromkeys((*offered, HANDOFF)))))
+        return finish(decision, (effective_door, tuple(dict.fromkeys((*(() if decision.spent else offered), HANDOFF)))))
     if decision.action == HANDOFF:
         return finish(decision)
     return Result(decision.action, decision, False)

@@ -146,12 +146,12 @@ def test_dev_reconciles_an_interrupted_spec_acceptance_after_worktree_removal(ad
     assert not advisor.granted(env, "spec_limit", N)
 
 
-def test_a_second_spec_limit_hands_off_without_asking_again(advised):
+def test_a_second_spec_limit_asks_once_more_with_handoff_alone(advised):
     advised.script = [CHANGES, reviser(), CHANGES, reviser(), CHANGES, reviser(), CHANGES]
     advised.advice = [{"action": "extra_round", "reason": "fixable", "evidence": []}]
     assert advised.run() is False
     assert len(advised.gh.posted("<!-- baton-spec-review")) == 4 and "ready-for-human" in advised.gh.labels
-    assert len(advised.advice_calls) == 1
+    assert len(advised.advice_calls) == 2
 
 
 # --- repeated spec grants (ADR 0014, #416) ------------------------------------------------------
@@ -186,9 +186,9 @@ def test_each_recurring_spec_limit_asks_again_until_the_cap(allowed):
     allowed.allow(3)
     allowed.script, allowed.advice = rounds(6), [GRANT] * 3
     assert allowed.run() is False
-    assert len(allowed.advice_calls) == 3 and reviews(allowed) == 6 and "ready-for-human" in allowed.gh.labels
+    assert len(allowed.advice_calls) == 4 and reviews(allowed) == 6 and "ready-for-human" in allowed.gh.labels
     assert "Extra rounds at this limit: 1 granted, 2 remaining." in allowed.advice_calls[1]
-    assert any("Advisor was not consulted" in n and "extra rounds granted: 3" in n for n in allowed.notes)
+    assert any("Advisor (DeepSeek): no decision" in n for n in allowed.notes)   # the cap: handoff alone
 
 
 @pytest.mark.parametrize("granted", [1, 2])
@@ -203,8 +203,8 @@ def test_a_restart_after_spec_grants_does_not_add_them_to_a_new_ceiling(allowed,
     assert allowed.run() is False
     # The deferred round runs again and is the last one: the cap hands off after it.
     assert reviews(allowed) == 3 + granted and "ready-for-human" in allowed.gh.labels
-    assert len(allowed.advice_calls) == granted
-    assert any(f"extra rounds granted: {granted}" in n for n in allowed.notes)
+    assert len(allowed.advice_calls) == granted + 1   # the cap consults once more, with handoff alone
+    assert any("Advisor (DeepSeek): no decision" in n for n in allowed.notes)
 
 
 def test_an_oversized_early_spec_review_cannot_push_the_latest_points_out(allowed):
@@ -481,14 +481,14 @@ def test_a_transient_failure_posts_one_adoption_comment_even_after_an_earlier_ro
     assert failed and len([c for c in adoptions(advised) if "round=3" in c]) == 1
 
 
-def test_adoption_spends_the_one_grant_and_the_cap_hands_off_without_the_advisor(allowed):
+def test_adoption_spends_the_one_grant_and_the_cap_asks_with_handoff_alone(allowed):
     allowed.allow(1)
     allowed.script = [POINTS, reviser(), POINTS, reviser(), POINTS, reviser(), POINTS]
     allowed.advice = [ADOPT]
     assert allowed.run() is False
-    assert len(allowed.advice_calls) == 1 and len(adoptions(allowed)) == 1 and reviews(allowed) == 4
+    assert len(allowed.advice_calls) == 2 and len(adoptions(allowed)) == 1 and reviews(allowed) == 4
     assert "ready-for-human" in allowed.gh.labels
-    assert any("Advisor was not consulted" in n and "extra rounds granted: 1" in n for n in allowed.notes)
+    assert any("Advisor (DeepSeek): no decision" in n for n in allowed.notes)
 
 
 def test_a_failed_adoption_post_does_not_stop_the_round(advised):
@@ -625,4 +625,4 @@ def test_spec_revision_denied_spent_across_recovery(advised, tmp_path, monkeypat
     ]
     assert advised.run() is False
     assert len([r for r in advised.runs if r["tag"].endswith("-rerun")]) == 1
-    assert len(advised.advice_calls) == 1
+    assert len(advised.advice_calls) == 2   # the retry, then the spent stop with handoff alone

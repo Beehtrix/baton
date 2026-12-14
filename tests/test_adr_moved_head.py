@@ -384,4 +384,5 @@ def test_a_moved_head_re_review_gets_no_extra_round_from_a_spent_grant(loop, mov
     assert loop.run() is False
     # Rounds 5 and 6 (max(3, 5 + 1)), then the spent grant fills the default cap of 1.
     assert len(loop.runs) == 3 and "ready-for-human" in loop.gh.labels
-    assert any("extra rounds granted: 1" in note for note in notes)
+    # At the cap the advisor is consulted once more, with handoff alone; here its call fails and the note says so.
+    assert any("Advisor (DeepSeek): no decision" in note for note in notes)

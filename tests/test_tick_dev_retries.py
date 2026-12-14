@@ -41,10 +41,11 @@ def test_a_dev_verify_retry_still_red_comments_only_its_explanation(advised_dev,
     advised_dev.script = [implements(), implements(commit=False)]
     seen = _watch_handoffs(monkeypatch)
     advised_dev.go()
-    assert _reasons(seen) == ["dev_verify_failed"] and len(advised_dev.advice_calls) == 1
+    assert _reasons(seen) == ["dev_verify_failed"] and len(advised_dev.advice_calls) == 2
+    assert advised_dev.advice_calls[1][1] == ("handoff",)
     writes = [c for c in advised_dev.gh.calls
               if c[:2] == ["issue", "comment"] or c[:2] == ["issue", "edit"] and "ready-for-human" in c]
-    assert [c[1] for c in writes] == ["comment", "edit"]
+    assert [c[1] for c in writes] == ["comment", "comment", "edit"]   # explanation, advisor record, label
     assert "baton-handoff" not in body_of(writes[0])
 
 
@@ -90,7 +91,7 @@ def test_dev_does_not_read_or_record_the_author_range_of_an_untrusted_verify_ret
     fake_agent_run(monkeypatch, run)
     advised_dev.go()
     assert failed_restore.detected and not failed_restore.git
-    assert _reasons(seen) == ["run_restore_failed"] and len(advised_dev.advice_calls) == 1
+    assert _reasons(seen) == ["run_restore_failed"] and len(advised_dev.advice_calls) == 2
     assert before_retry == [attempts.read_text()] and not advised_dev.gh.ran("pr", "create")
 
 
@@ -107,7 +108,7 @@ def test_a_failed_dev_verify_note_still_labels_and_notifies(advised_dev, monkeyp
         "#300: local CI verification failed"]
     writes = [c for c in advised_dev.gh.calls
               if c[:2] == ["issue", "comment"] or c[:2] == ["issue", "edit"] and "ready-for-human" in c]
-    assert [c[1] for c in writes] == ["comment", "edit"]   # the failed comment attempt, then the label
+    assert [c[1] for c in writes] == ["comment", "comment", "edit"]   # failed note, failed record, label
     assert "#300: could not post the verification failure note" in advised_dev.log()
 
 
@@ -233,8 +234,8 @@ def test_dev_blocked_after_a_granted_retry_hands_off_once(advised_dev, monkeypat
     advised_dev.script = [lambda cwd, output: {**DONE, "outcome": "RESULT: failed boom"},
                           lambda cwd, output: {**DONE, "outcome": "RESULT: blocked no plan", "reply": "stuck"}]
     assert advised_dev.go()[1] == 80
-    assert _reasons(seen) == ["dev_blocked"] and len(advised_dev.advice_calls) == 1
-    assert len(advised_dev.runs) == 2
+    assert _reasons(seen) == ["dev_blocked"] and len(advised_dev.advice_calls) == 2
+    assert advised_dev.advice_calls[1][1] == ("handoff",) and len(advised_dev.runs) == 2
 
 
 def test_dev_verification_retry_resumes_after_deferral(advised_dev, monkeypatch):
@@ -312,7 +313,7 @@ def test_dirty_fix_worktree_hands_off_without_advisor(ctx, monkeypatch):
 
     monkeypatch.setattr(tick.session, "run_process", process)
     assert ctx.make().run() == 0
-    assert not calls and _reasons(seen) == ["fix_worktree_diverged"]
+    assert len(calls) == 1 and _reasons(seen) == ["fix_worktree_diverged"]   # handoff-alone consultation
 
 
 @pytest.mark.parametrize("stale", [False, True])

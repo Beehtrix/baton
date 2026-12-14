@@ -49,7 +49,7 @@ def test_an_unlisted_reason_fails_before_any_label_change(env, monkeypatch):
     assert labelled == [] and events == [] and notes == []
 
 
-def test_a_category_4_reason_hands_off_with_no_advisor_call(env, monkeypatch):
+def test_a_category_4_reason_is_consulted_once_with_handoff_alone(env, monkeypatch):
     labelled, events, notes, calls = [], [], [], []
 
     class Hooks:
@@ -59,12 +59,18 @@ def test_a_category_4_reason_hands_off_with_no_advisor_call(env, monkeypatch):
     monkeypatch.setattr(handoff, "label_ready",
                         lambda env, kind, number, remove=(): labelled.append((kind, number, remove)) or MagicMock(returncode=0))
     monkeypatch.setattr(handoff.notify, "notify", lambda title, text="": notes.append((title, text)))
-    monkeypatch.setattr(handoff.advisor, "advise", lambda *a, **k: calls.append(1) or handoff.advisor.Decision("handoff"))
+    monkeypatch.setattr(handoff, "one_way_door", lambda *a: "")
+    monkeypatch.setattr(handoff.advisor, "advise",
+                        lambda env, point, item, snapshot, actions, **k: calls.append((snapshot, actions, k["mode"]))
+                        or handoff.advisor.Decision("handoff"))
     monkeypatch.setattr(handoff.advisor, "settings", lambda e: Advisor(env_file=None, backend_order=("deepseek",), mode="live"))
     result = handoff.perform(env, "auto_merge_off", kind="pr", number="1",
                              title="PR #1 review passed", text="auto-merge is off", hooks=Hooks())
     assert result.action == handoff.HANDOFF and result.handed_off
-    assert labelled == [("pr", "1", ())] and calls == []
+    assert labelled == [("pr", "1", ())]
+    # The caller passed no snapshot: the runner builds the minimal one, and the repository's mode applies.
+    assert calls == [("Task: pr #1\nStop reason: auto_merge_off\nTitle: PR #1 review passed\n"
+                      "Hand-off text: auto-merge is off", (), "live")]
     assert events == [("handoff", "auto_merge_off", "--reason", "auto_merge_off")]
     assert notes == [("PR #1 review passed", "auto-merge is off Reason auto_merge_off (category 4).")]
     assert handoff.REASONS["auto_merge_off"].category == 4
@@ -117,8 +123,8 @@ def test_category_4_sites_have_direct_mode_and_no_recovery_actions():
         assert entry.category == 4 and entry.mode == "direct" and entry.actions == ()
 
 
-def test_a_live_worker_reason_without_offered_actions_still_hands_off(env, monkeypatch):
-    """Unwired callers keep today's handoff: live retry is opt-in via observed_actions."""
+def test_a_live_worker_reason_without_offered_actions_is_consulted_with_handoff_alone(env, monkeypatch):
+    """A caller that offers no recovery still gets one consultation, for the hand-off."""
     labelled, calls = [], []
 
     class Hooks:
@@ -128,11 +134,13 @@ def test_a_live_worker_reason_without_offered_actions_still_hands_off(env, monke
     monkeypatch.setattr(handoff, "label_ready",
                         lambda *a, **k: labelled.append(1) or MagicMock(returncode=0))
     monkeypatch.setattr(handoff.notify, "notify", lambda *a, **k: None)
-    monkeypatch.setattr(handoff.advisor, "advise", lambda *a, **k: calls.append(1) or handoff.advisor.Decision("handoff"))
+    monkeypatch.setattr(handoff, "one_way_door", lambda *a: "")
+    monkeypatch.setattr(handoff.advisor, "advise",
+                        lambda env, point, item, snapshot, actions, **k: calls.append(actions) or handoff.advisor.Decision("handoff"))
     monkeypatch.setattr(handoff.advisor, "settings", lambda e: Advisor(env_file=None, backend_order=("deepseek",), mode="live"))
     result = handoff.perform(env, "review_run_failed", kind="pr", number="1",
                              title="t", text="failed", hooks=Hooks())
-    assert result.handed_off and labelled == [1] and calls == []
+    assert result.handed_off and labelled == [1] and calls == [()]
 
 
 def test_a_live_retry_step_is_returned_when_the_caller_offers_it(env, monkeypatch):
@@ -787,3 +795,42 @@ def test_the_spec_limit_offers_adoption_on_the_round_limit_path(env, monkeypatch
                     snapshot="snap", revalidate=lambda: True, grant_round="3")
     assert seen[0][0] == ("extra_round",) and seen[0][1] is None
 
+
+
+def _record_run(env, monkeypatch, *, post_ok):
+    """A before_labels hand-off with an advisor record: what was posted, in order, and the notice."""
+    order, notes = [], []
+
+    class Hooks:
+        def task(self, kind, key, *args):
+            pass
+
+    def post(env_, number, body, **k):
+        order.append(("post", body.splitlines()[0]))
+        return post_ok
+
+    monkeypatch.setattr(handoff, "post_body", post)
+    monkeypatch.setattr(handoff, "label_ready",
+                        lambda *a, **k: order.append(("label",)) or MagicMock(returncode=0))
+    monkeypatch.setattr(handoff.notify, "notify", lambda title, text="": notes.append(text))
+    monkeypatch.setattr(handoff, "one_way_door", lambda *a: "")
+    monkeypatch.setattr(handoff.advisor, "advise", lambda *a, **k: handoff.advisor.Decision(
+        "handoff", reason="nothing to retry", advised="handoff", called=True, backend="deepseek"))
+    monkeypatch.setattr(handoff.advisor, "settings", lambda e: Advisor(env_file=None, backend_order=("deepseek",), mode="live"))
+    result = handoff.perform(env, "spec_rejected", kind="issue", number="7", title="t", text="rejected",
+                             hooks=Hooks(), before_labels=lambda: order.append(("caller comment",)))
+    assert result.handed_off
+    return order, notes
+
+
+def test_a_before_labels_handoff_posts_the_record_as_its_own_comment_after_the_callers(env, monkeypatch):
+    order, notes = _record_run(env, monkeypatch, post_ok=True)
+    assert [step[0] for step in order] == ["caller comment", "post", "label"]
+    assert order[1][1] == handoff.marker_line("spec_rejected", "")
+    assert "Advisor (DeepSeek) chose handoff: nothing to retry." in notes[0]
+
+
+def test_a_failed_record_post_still_labels_and_the_notice_carries_the_record(env, monkeypatch):
+    order, notes = _record_run(env, monkeypatch, post_ok=False)
+    assert [step[0] for step in order] == ["caller comment", "post", "label"]
+    assert "Advisor (DeepSeek) chose handoff: nothing to retry." in notes[0]

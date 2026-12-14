@@ -1379,14 +1379,14 @@ def test_a_pr_touching_an_owner_review_path_goes_to_the_owner_after_ci(run):
     assert "README.md" not in run.texts["PR #335 review and CI passed"]
 
 
-def test_a_live_owner_path_handoff_makes_no_provider_call(run, monkeypatch):
+def test_a_live_owner_path_handoff_consults_the_provider_once_and_still_hands_off(run, monkeypatch):
     observing = []
     monkeypatch.setattr(advisor, "settings", lambda env: Advisor(env_file=None, backend_order=("deepseek",), mode="live", snapshot_chars=1000))
     monkeypatch.setenv(advisor.KEY, "fake-advisor-key")
     monkeypatch.setattr(advisor, "call_deepseek", lambda *a, **k: observing.append(1) or ({}, {}))
     run.gh.set(files_api=[{"filename": "bin/guard.sh"}])
     run.go(OWNER_REVIEW_PATHS="bin/guard.sh")
-    assert observing == []                                    # zero provider requests, live mode
+    assert observing == [1]                                   # one provider request, live mode (ADR 0032)
     assert not run.merged() and "bin/guard.sh" in run.texts["PR #335 review and CI passed"]
     assert run.events.count("notify PR #335 review and CI passed") == 1   # one handoff
     assert "owner_review_path" in run.texts["PR #335 review and CI passed"] or run.labelled("ready-for-human")
