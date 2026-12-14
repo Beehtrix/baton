@@ -15,7 +15,7 @@ import json
 import re
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -856,18 +856,76 @@ def _owner_action(env, reason, kind, number):
     return OWNER_ACTION[kind]
 
 
-def _sanitize(env, text, cap=COMMENT_CAP):
-    """TEXT fit for a public comment: no secrets, no runner-host paths, bounded to CAP characters."""
+@dataclass(frozen=True)
+class Evidence:
+    """What a handoff of a failed review run carries (#920). LEAD is runner-written text, kept whole.
+    DETAIL is text that may be long (a `gh` stderr): it gets what the comment's cap leaves and is cut
+    from its front. TAIL is the run log's last lines, for the owner's Telegram message only."""
+    lead: str
+    detail: str = ""
+    tail: str = ""
+
+
+class Scrubbed(str):
+    """Text already cleaned and fitted: _sanitize passes it on unchanged."""
+
+
+def _scrub(env, text):
+    """TEXT without credentials and runner-host paths, not bounded."""
     text = advisor.redact(text, advisor.redaction_values(env)).strip()
     roots = {str(root) for group in (env.dirs, env.config.paths) for root in vars(group).values() if root}
     roots.add(str(env.home))
     roots |= {str(Path(root).resolve()) for root in roots}
     # Longest first, so the most specific directory is replaced whole.
     found = "|".join(re.escape(root) for root in sorted(roots, key=len, reverse=True) if len(root) > 1)
-    text = re.sub(rf"(?:{found})(?![\w-])", PATH_PLACEHOLDER, text)
+    return re.sub(rf"(?:{found})(?![\w-])", PATH_PLACEHOLDER, text)
+
+
+def _sanitize(env, text, cap=COMMENT_CAP):
+    """TEXT fit for a public comment: no credentials, no runner-host paths, bounded to CAP characters."""
+    if isinstance(text, Scrubbed) and len(text) <= cap:
+        return text
+    text = _scrub(env, text)
     if len(text) > cap:
         text = text[:cap] + " … [truncated]"
     return text
+
+
+def fit_why(env, evidence):
+    """The comment's why text for EVIDENCE: both parts are cleaned first, then the detail is cut from its
+    front to the COMMENT_CAP the lead leaves, so a redaction placeholder never pushes it over."""
+    lead, detail = _scrub(env, evidence.lead), _scrub(env, evidence.detail)
+    room = COMMENT_CAP - len(lead) - 1
+    if len(detail) > room:
+        detail = "…" + detail[len(detail) - (room - 1):] if room >= 2 else ""
+    return Scrubbed(f"{lead} {detail}" if detail else lead)
+
+
+TELEGRAM_LIMIT, TAIL_CAP = 4096, 2000   # a Telegram text in UTF-16 code units; the log tail's own bound
+TAIL_OMITTED = "log tail omitted (message too long)"
+
+
+def _units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit_tail(used, tail):
+    """What follows a Telegram text of USED units: the tail whole when it fits, else its last characters
+    behind `…`, else the omission notice, else nothing. Every appended unit counts, the separator first."""
+    if not tail:
+        return ""
+    space = TELEGRAM_LIMIT - used - 1
+    cap = min(TAIL_CAP, space)
+    if _units(tail) <= cap:
+        return "\n" + tail
+    suffix = ""
+    for char in reversed(tail[-(cap - 1):] if cap > 1 else ""):
+        if _units(suffix) + _units(char) > cap - 1:
+            break
+        suffix = char + suffix
+    if suffix:
+        return "\n…" + suffix
+    return "\n" + TAIL_OMITTED if space >= _units(TAIL_OMITTED) else ""
 
 
 def _comment_history(env, number):
@@ -987,10 +1045,14 @@ def post_body(env, number, body, *, kind="pr", anywhere=False):
 
 
 def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, item, episode,
-            after_labels, decision=None, before_labels=None, required=False, head=""):
+            after_labels, decision=None, before_labels=None, required=False, head="", evidence=None):
     """The one terminal handoff: outcomes, labels, telemetry, notify, log. REQUIRED posts the
     one-way-door comment before a caller's before_labels callback. A failed post is logged and
-    the hand-off still completes: a one-way door reaches the owner either way."""
+    the hand-off still completes: a one-way door reaches the owner either way. With EVIDENCE the
+    advisor's note keeps its status and drops its reason, which can repeat worker output, and the
+    notification ends with the log tail (#920)."""
+    if decision and evidence:
+        decision = replace(decision, reason="")
     if required:
         _post_reason(env, reason, entry, kind=kind, number=number,
                      why=text() if callable(text) else text, decision=decision, head=head)
@@ -1030,6 +1092,8 @@ def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, ite
     body = (text() if callable(text) else text) + f" Reason {reason} (category {entry.category})."
     if decision:
         body += advisor.handoff_note(decision)
+    if evidence:
+        body += _fit_tail(_units(f"baton {notify.label(env)}: {title}\n{body}"), _scrub(env, evidence.tail))
     notify.notify(title, body)
     notify.log(f"handoff {reason} category={entry.category}")
     if finishing_push:
@@ -1202,7 +1266,7 @@ def run_restore_failed(env, failure, *, kind, number, hooks, episode=""):
 def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item="", episode="",
             snapshot="", revalidate=None, after_labels=None, observed_actions=None,
             transient=False, continuation=None, resume=False, fallback=False, before_labels=None, grant_round="",
-            fields=None, loop_facts=False, facts="", head=""):
+            fields=None, loop_facts=False, facts="", head="", evidence=None):
     """Validate REASON, apply its rule or advisor action, and on handoff run labels/telemetry/notify.
 
     KIND is "pr" or "issue". REMOVE is labels to drop before adding ready-for-human. AFTER_LABELS
@@ -1216,13 +1280,16 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
     GRANT_ROUND names the completed round at a round limit: it never gets a second grant (ADR 0014).
     FIELDS are extra keys for the advisor's decision record. FACTS is a runner-facts line the advisor
     keeps in its decision and the handoff note repeats after its reason (#725). HEAD is the head the PR
-    was approved at; the hand-off comment's marker records it (#874).
+    was approved at; the hand-off comment's marker records it (#874). EVIDENCE (an Evidence) replaces TEXT
+    with the failed run's fitted evidence and adds the log tail to the notification (#920).
     Raises UnknownReason before any side effect when REASON is not in the table.
     """
     entry = REASONS.get(reason)
     if entry is None:
         raise UnknownReason(f"unlisted handoff reason: {reason!r}")
     episode = str(episode or item or number)
+    if evidence:
+        text = fit_why(env, evidence)
 
     def finish(decision=None, door=None):
         """DOOR is (why, options) of a one-way door: the comment then asks the question with its options."""
@@ -1238,7 +1305,8 @@ def perform(env, reason, *, kind, number, title, text, hooks, remove=(), item=""
                              f"Options: {', '.join(options)}.")
         return _finish(env, reason, entry, kind=kind, number=number, title=title, text=asked, hooks=hooks,
                        remove=remove, item=item, episode=episode, after_labels=after_labels,
-                       decision=decision, before_labels=before_labels, required=bool(door), head=head)
+                       decision=decision, before_labels=before_labels, required=bool(door), head=head,
+                       evidence=evidence)
 
     if reason in RETRY_REASONS:
         # The ADR merge replays a transport failure, then hands off with its usual observation (#151).

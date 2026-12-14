@@ -27,6 +27,7 @@ from typing import NamedTuple
 from . import advisor, agents, base_note, check_verdicts, checkpoint, checks as check_section, conflict_fix, design_findings, dispatch, fix, handoff as owner_handoff, hooks as telemetry, merge, notify, pick, pr as pr_helpers, prompts, runner_facts, scratch, tiers, vendors
 from .common import MODEL_FIELD, bot_login_of, runner_authored, trusted_comment, Deferred, Exhausted, PROFILE_MARKER, RestoreFailed, cited_adr_keys, git, defang_markers, model_suffix
 from .eligibility import list_open_issues
+from .quota import atomic_json
 from . import recovery as task_recovery
 
 REPLY_CAP = 60000
@@ -649,11 +650,96 @@ class Review:
         self.queued_conflict_review = False
         self.review_choice = None   # the profile's review tier before the per-round path floor (#746)
         self.fail_reason = ""   # the handoff reason of the last failed run; ALREADY when it handed off itself
+        self.failure = None     # the evidence of the last failed review run of this attempt (#920)
+        self.failure_status = ""
+        self.read_result = None   # the `gh` result of the PR read that last failed
 
     def failed(self, reason, outcome):
         """Classify a runner-generated failure where it is produced (#125)."""
         self.fail_reason = reason
         return outcome
+
+    # --- the evidence of a failed review run, for every later review handoff of the attempt (#920) ---
+    FAILURE_FIELDS = ("pr", "round", "head", "vendor", "rc", "log")
+    RUN_FAILED = re.compile(r"RESULT: failed \S+(?: (?P<status>[a-z_]+))? rc=(?P<rc>\d+)")
+
+    def failure_path(self):
+        return Path(self.state, f"review-failure-{self.pr}.json")
+
+    def record_failure(self, round, head, vendor, out):
+        """Keep a failed run's vendor, run exit code (the settled outcome's `rc=`, absent for a refusal) and log."""
+        found = self.RUN_FAILED.match(out["outcome"])
+        self.failure = {"pr": str(self.pr), "round": str(round), "head": head, "vendor": vendor,
+                        "rc": found["rc"] if found else "", "log": str(out.get("log") or "")}
+        self.failure_status = (found["status"] or "") if found else ""
+        atomic_json(self.failure_path(), self.failure)
+
+    def clear_failure(self):
+        self.failure, self.failure_status = None, ""
+        self.failure_path().unlink(missing_ok=True)
+
+    def current_failure(self, round=None, head=None):
+        """The saved failure when it belongs to this attempt's round and head, else None."""
+        round = str(self.values.get("round", "")) if round is None else str(round)
+        head = (git(self.wt, "rev-parse", "HEAD") or "") if head is None else head
+        if self.failure is None:
+            try:
+                saved = json.loads(self.failure_path().read_text())
+            except (OSError, ValueError):
+                return None
+            if not isinstance(saved, dict) or any(not isinstance(saved.get(key), str) for key in self.FAILURE_FIELDS):
+                return None
+            self.failure = {key: saved[key] for key in self.FAILURE_FIELDS}
+        failure = self.failure
+        return failure if (failure["pr"], failure["round"], failure["head"]) == (str(self.pr), round, head) else None
+
+    @staticmethod
+    def log_tail(path, lines=10, window=65536):
+        """The last LINES non-empty lines of the run log at PATH, None when it is missing, unreadable or empty."""
+        try:
+            with open(path, "rb") as log:
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - window))
+                data = log.read()
+        except OSError:
+            return None
+        rows = [row.strip() for row in data.decode(errors="replace").splitlines() if row.strip()]
+        return "\n".join(rows[-lines:]) or None
+
+    def read_evidence(self):
+        """(lead text, detail) for the PR read that failed: a `gh` failure's exit code and stderr, or that the
+        data was invalid; nothing when no `gh` result was recorded."""
+        result = self.read_result
+        if result is None:
+            return "", ""
+        if result.returncode == 0:
+            return "The PR data GitHub returned was invalid.", ""
+        stderr = pr_helpers.why(result).removeprefix(" (gh: ").removesuffix(")")
+        return f"gh exited {result.returncode}:" if stderr else f"gh exited {result.returncode}.", stderr
+
+    def evidence(self, sentence, *, read=False):
+        """The Evidence of a review handoff of this attempt, None when there is nothing to add. SENTENCE is
+        the runner's own text; the failed run's vendor and exit code, and the PR read's failure when READ,
+        follow it. The log's last lines are for the owner's notification only."""
+        failure = self.current_failure()
+        facts, tail = [], ""
+        if failure:
+            tail = self.log_tail(failure["log"]) if failure["log"] else None
+            facts = [f"Reviewer: {failure['vendor']}.", *([f"Status: {self.failure_status}."] if self.failure_status else []),
+                     f"Run exit code: {failure['rc'] or 'unavailable'}."]
+            if tail is None:
+                facts.append("Run log: unavailable.")
+                tail = "unavailable"
+        lead, detail = self.read_evidence() if read else ("", "")
+        if not facts and not lead:
+            return None
+        link = "" if self.url in sentence else self.url
+        return owner_handoff.Evidence(" ".join(filter(None, [sentence, *facts, link, lead])), detail, tail)
+
+    def reason_evidence(self, reason, text, *, settled=False):
+        """The Evidence of a reviewer-role handoff for REASON: the settled outcome of a failed run (SETTLED)
+        stays out of the comment, any other TEXT is the runner's own and stays the lead."""
+        return self.evidence("The review run failed." if settled and reason == "review_run_failed" else text)
 
     # --- small steps every gate shares ---
     def label(self, *options):
@@ -661,14 +747,18 @@ class Review:
 
     def handoff(self, reason, title, text, *, snapshot="", revalidate=None, transient=False,
                 continuation=None, resume=False, observed_actions=None, fallback=False, grant_round="",
-                loop_facts=False, facts=""):
-        """Owner handoff or category-1 retry through the shared entry (#125, #151)."""
-        return owner_handoff.perform(
+                loop_facts=False, facts="", evidence=None):
+        """Owner handoff or category-1 retry through the shared entry (#125, #151). A handoff that
+        published its EVIDENCE retires the saved failure."""
+        result = owner_handoff.perform(
             self.env, reason, kind="pr", number=self.pr,
             title=title, text=text, hooks=self.hooks, item=self.pr, episode=self.issue or self.pr,
             snapshot=snapshot, revalidate=revalidate, observed_actions=observed_actions,
             transient=transient, continuation=continuation, resume=resume, fallback=fallback,
-            grant_round=grant_round, loop_facts=loop_facts, facts=facts)
+            grant_round=grant_round, loop_facts=loop_facts, facts=facts, evidence=evidence)
+        if evidence is not None and result.handed_off:
+            self.clear_failure()
+        return result
 
     def retry_binding(self, role):
         evidence = None
@@ -691,10 +781,15 @@ class Review:
         fingerprint = getattr(self, "worker_start", {}).get(role)
         if role not in getattr(self, "worker_start", {}):
             fingerprint = binding()
+        def hand_off(text=None, **kw):
+            # The settled outcome of a run carries worker text and a host path: the comment gets the
+            # runner's sentence and the evidence fields instead (#920).
+            evidence = self.reason_evidence(reason, detail if text is None else text, settled=text is None) if role == "reviewer" else None
+            return self.handoff(reason, title, f"{detail if text is None else text} {self.url}",
+                                fallback=fallback, evidence=evidence, **kw)
         result = task_recovery.request(
             self.env, self.issue or self.pr, self.pr, reason, role, vendor, detail, fingerprint, binding,
-            lambda text=detail, **kw: self.handoff(reason, title, f"{text} {self.url}",
-                                                   fallback=fallback, **kw),
+            hand_off,
             local=reason in LOCAL_FAILURES, **self.retry_picker(pinned))
         return (result[0]["action"], result[1]) if result else (owner_handoff.HANDOFF, vendor)
 
@@ -705,7 +800,8 @@ class Review:
             lambda reason: reason.startswith(prefix) and reason not in LOCAL_FAILURES,
             lambda: self.retry_binding(role),
             lambda text: self.handoff("review_run_failed" if role == "reviewer" else "screenshot_run_failed",
-                                      f"PR #{self.pr} needs you", text),
+                                      f"PR #{self.pr} needs you", text,
+                                      evidence=self.evidence(text) if role == "reviewer" else None),
             **self.retry_picker(pinned))
 
     BINDING_FIELDS = ("reviewed_head", "base_branch", "reviewed_issue", "verdict_digest",
@@ -720,7 +816,14 @@ class Review:
 
     def read_post_inputs_transient(self, *, once=False):
         """read_post_inputs plus whether a `retry` status came from a transient `gh` failure."""
-        data, transient = self.read_pr("title,labels", once=once)
+        self.read_result = None
+        request = pr_helpers.call if once else pr_helpers.gh
+
+        def recorded(*args, **kwargs):
+            self.read_result = request(*args, **kwargs)
+            return self.read_result
+
+        data, transient = self.read_pr("title,labels", once=once, request=recorded)
         if data is None:
             return None, "retry", transient
         if data["state"] != "OPEN":
@@ -731,7 +834,7 @@ class Review:
             return None, "retry", False
         if any(label.get("name") == "ready-for-human" for label in labels):
             return None, "paused", False
-        history, transient = read_feedback_history(self.repo, self.pr, pr_helpers.call if once else pr_helpers.gh)
+        history, transient = read_feedback_history(self.repo, self.pr, recorded)
         return ({**data, **history}, "ok", False) if history is not None else (None, "retry", transient)
 
     def comment_post_binding(self, body, round, outcome, reviewer, head, data):
@@ -891,9 +994,9 @@ class Review:
             marker="baton-screenshot-review", step="screenshot", fail_label="screenshot review",
             digest_field="screenshot_digest")
 
-    def read_pr(self, more, *, once=False):
+    def read_pr(self, more, *, once=False, request=None):
         fields = f"{self.REVISION_FIELDS},{more}"
-        request = pr_helpers.call if once else pr_helpers.gh
+        request = request or (pr_helpers.call if once else pr_helpers.gh)
         result = request("pr", "view", str(self.pr), "-R", self.repo, "--json", fields)
         if result.returncode != 0:
             return None, pr_helpers.transient(result)
@@ -1132,6 +1235,7 @@ class Review:
         A transient `gh` failure waits on the category-1 retry stored under `review_comment_missing` (the
         on-disk key stays across releases, ADR 0008), bound to the pre-review read so it never equals the
         fixer's checkpoint binding (#858). A read that cannot succeed hands off as `review_pr_read_failed`."""
+        self.read_result = None   # an early handoff below must not show an earlier read's result
         pr = str(self.pr)
         episode = self.issue or pr
         reason = "review_comment_missing"
@@ -1141,7 +1245,7 @@ class Review:
                    "issue": "", "screenshot_digest": "", "read": "review"}
 
         def read_failed():
-            self.handoff("review_pr_read_failed", title, text)
+            self.handoff("review_pr_read_failed", title, text, evidence=self.evidence(text, read=True))
             self.fail_reason = ALREADY
             return None, "RESULT: failed reading the PR revision for review"
 
@@ -1153,7 +1257,8 @@ class Review:
         if pending and pending["continuation"] != binding:
             return read_failed()
         if pending:
-            result = self.handoff(reason, title, text, resume=True, fallback=True)
+            result = self.handoff(reason, title, text, resume=True, fallback=True,
+                                  evidence=self.evidence(text, read=True))
             if result.action == owner_handoff.DEFER:
                 return None, DEFERRED_POST
             if result.action != owner_handoff.RETRY:
@@ -1164,7 +1269,8 @@ class Review:
                 owner_handoff.restore_retry(self.env, episode, reason, pr, pending)
             return None, DEFERRED_POST
         if status == "retry" and transient:
-            result = self.handoff(reason, title, text, transient=True, continuation=binding, fallback=True)
+            result = self.handoff(reason, title, text, transient=True, continuation=binding, fallback=True,
+                                  evidence=self.evidence(text, read=True))
             return (None, DEFERRED_POST) if result.action == owner_handoff.DEFER else read_failed()
         if status == "retry":
             return read_failed()
@@ -1308,7 +1414,9 @@ class Review:
         if not self.review_allowed(reviewer, model):
             return self.failed(ALREADY, "RESULT: failed actual reviewer model may be a PR author")
         if not outcome.startswith(REVIEWED):
+            self.record_failure(round, head, reviewer, out)
             return outcome
+        self.clear_failure()
         review_note = ""
         if vendors.same_vendor_review(reviewer) and reviewer in vendors.review_excluded(self.state, pr, self.fixed_by):
             mode = vendors.same_vendor_review_mode(self.state, pr, reviewer, model)
@@ -1655,7 +1763,8 @@ class Review:
             pending_seed = task_recovery.resume(
                 self.env, self.issue or pr, pr, lambda reason: reason == seed_reason,
                 lambda: self.retry_binding("reviewer"),
-                lambda text: self.handoff(seed_reason, f"PR #{pr} needs you", text), local=True)
+                lambda text: self.handoff(seed_reason, f"PR #{pr} needs you", text,
+                                          evidence=self.reason_evidence(seed_reason, text)), local=True)
             if pending_seed is False:
                 self.drop()
                 return 0
@@ -1663,7 +1772,8 @@ class Review:
             if pending_seed:
                 if not seeded:
                     self.handoff(seed_reason, f"PR #{pr} needs you",
-                                 f"RESULT: failed recording PR authors after retry {self.url}")
+                                 f"RESULT: failed recording PR authors after retry {self.url}",
+                                 evidence=self.reason_evidence(seed_reason, "RESULT: failed recording PR authors after retry"))
                     self.drop()
                     return 0
                 task_recovery.clear(self.env, self.issue or pr, pr)
@@ -1676,12 +1786,14 @@ class Review:
                     # Live: a handoff advice or a grant that failed revalidation ends it, with one
                     # handoff. Only off and observe keep the old continuation below.
                     self.handoff(seed_reason, f"PR #{pr} needs you",
-                                 f"RESULT: failed recording PR authors {self.url}")
+                                 f"RESULT: failed recording PR authors {self.url}",
+                                 evidence=self.reason_evidence(seed_reason, "RESULT: failed recording PR authors"))
                     self.drop()
                     return 0
                 if action != owner_handoff.HANDOFF and not self.seed():
                     self.handoff(seed_reason, f"PR #{pr} needs you",
-                                 f"RESULT: failed recording PR authors after retry {self.url}")
+                                 f"RESULT: failed recording PR authors after retry {self.url}",
+                                 evidence=self.reason_evidence(seed_reason, "RESULT: failed recording PR authors after retry"))
                     self.drop()
                     return 0
                 if action != owner_handoff.HANDOFF:
@@ -1758,8 +1870,9 @@ class Review:
                         return 75
                     if not outcome.startswith(REVIEWED):
                         if self.fail_reason != ALREADY:   # a refusal handed off where it was decided
-                            self.handoff(self.fail_reason or "review_run_failed", f"PR #{pr} review failed ({reviewer})",
-                                         f"{outcome} {self.url}")
+                            reason = self.fail_reason or "review_run_failed"
+                            self.handoff(reason, f"PR #{pr} review failed ({reviewer})", f"{outcome} {self.url}",
+                                         evidence=self.reason_evidence(reason, outcome, settled=True))
                         self.drop()
                         return 0
                     task_recovery.clear(self.env, self.issue or str(pr), str(pr))

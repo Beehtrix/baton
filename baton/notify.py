@@ -131,7 +131,7 @@ def deliver(label_text, title, text, strict, config=None, name=None):
     """The body of notify() and send(): the runner-log line, then Telegram. CONFIG, when given,
     replaces the session in every helper; helpers are called without it otherwise."""
     given = {} if config is None else {"config": config}
-    log(title + (f" | {text}" if text else ""), **given, **({} if config is None else {"name": name}))
+    log(title + (f" | {' '.join(text.split())}" if text else ""), **given, **({} if config is None else {"name": name}))
     if not configured(**given):
         return True
     form = lambda chat, extra: (urllib.parse.urlencode({

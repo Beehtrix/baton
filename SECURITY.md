@@ -39,6 +39,7 @@ Claude's `CLAUDE_CODE_OAUTH_TOKEN`) sit under `~/.config/baton/`, which `bin/gua
 Claude agents from reading. No agent inherits these keys; the setup-token goes only to the
 `claude` processes baton starts, never to another vendor's agent, a verify hook or a CI command.
 It is in those processes' environment, so a command a Claude run executes can read it.
+A review handoff comment names the failed run's vendor and exit code but never quotes its run log; only the owner's Telegram notification carries the log's last lines, redacted.
 
 Files in the secret directories (`~/.config/baton`, `~/.ssh`, `~/.config/gh`) must be regular
 files, not symlinks: the guard protects only paths inside those directories, so a symlink's
