@@ -302,7 +302,8 @@ def test_the_closing_summary_with_a_401_is_posted_once(fake, monkeypatch):
     fake.reply(REJECTED, {"match": "/events", "out": "[[]]"}, {"match": "/comments", "out": "[[]]"})
     rows = [{"repo": "o/a", "number": 6, "title": "t", "state_reason": "completed", "prs": []}]
     with pytest.raises(Exception) as deferred:
-        closing_check.close(SimpleNamespace(gh_repo="o/a"), "5", "SPEC: close completed", "done", rows, "claude", "m")
+        no_app = SimpleNamespace(owner="o", config=SimpleNamespace(github_app=None))
+        closing_check.close(SimpleNamespace(gh_repo="o/a", env=no_app), "5", "SPEC: close completed", "done", rows, "claude", "m")
     assert type(deferred.value).__name__ == "Deferred" and len(fake.runs("issue comment")) == 1
 
 

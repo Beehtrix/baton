@@ -12,7 +12,8 @@ import json
 import re
 
 from . import dispatch, eligibility, git_retry, handoff as owner_handoff, notify, pr as pr_helpers, prompts, review
-from .common import MARKER_VENDOR, MODEL_FIELD, Deferred, defang_markers, defang_value, last_line, model_suffix
+from .common import (MARKER_VENDOR, MODEL_FIELD, Deferred, bot_login_of, defang_markers, defang_value, last_line,
+                     model_suffix, runner_authored)
 
 GITHUB = "github"    # the "vendor" of a deferral caused by an unreadable read
 WORKTREE = "closing-{issue}"
@@ -150,20 +151,35 @@ def handoff(tick, issue, why):
         item=issue, episode=issue)
 
 
-def counting_reasons(repo, issue):
-    """The close reasons of the `baton-closing-summary` markers that count for ISSUE: in a comment by the
-    runner's own login (compared case-insensitively) created after the parent's latest `closed` event.
-    None when the login, the events or the comments cannot be read completely, or when a field that
-    settles authorship or order (a `closed` event's id and time, a comment's author, time and body) is
-    missing or malformed."""
+def runner_logins(env):
+    """(is_runner, ok): is_runner tells whether a comment author is the runner. With an App configured the
+    runner is the owner (pre-cutover summaries) or the bot login (ADR 0047), no `gh api user` call; with
+    none it is the login `gh api user` reports. Every comparison ignores case. ok is False when the legacy
+    login cannot be read."""
+    bot = bot_login_of(env)
+    if bot:
+        owner, bot = env.owner.casefold(), bot.casefold()
+        return (lambda author: runner_authored(author.casefold(), owner, bot)), True
     result = pr_helpers.gh("api", "user")
     try:
         login = json.loads(result.stdout)["login"] if result.returncode == 0 else None
     except (KeyError, TypeError, ValueError):
         login = None
+    if not isinstance(login, str) or not login:
+        return None, False
+    return (lambda author: author.casefold() == login.casefold()), True
+
+
+def counting_reasons(env, repo, issue):
+    """The close reasons of the `baton-closing-summary` markers that count for ISSUE: in a comment by the
+    runner (see runner_logins) created after the parent's latest `closed` event.
+    None when the runner's login, the events or the comments cannot be read completely, or when a field that
+    settles authorship or order (a `closed` event's id and time, a comment's author, time and body) is
+    missing or malformed."""
+    is_runner, ok = runner_logins(env)
     events = review.read_rows(repo, "issues", issue, "events")
     comments = review.read_rows(repo, "issues", issue, "comments")
-    if not isinstance(login, str) or not login or events is None or comments is None:
+    if not ok or events is None or comments is None:
         return None
     if any(e.get("event") == "closed" and (type(e.get("id")) is not int or not isinstance(e.get("created_at"), str))
            for e in events):
@@ -175,7 +191,7 @@ def counting_reasons(repo, issue):
         if not isinstance(user, dict) or not isinstance(user.get("login"), str) \
                 or not isinstance(created, str) or not isinstance(body, str):
             return None
-        if user["login"].casefold() != login.casefold() or created <= closed_at:
+        if not is_runner(user["login"]) or created <= closed_at:
             continue
         reasons.update(reason for number, reason in MARKER_RE.findall(body) if number == str(issue))
     return reasons
@@ -202,7 +218,7 @@ def close(tick, issue, outcome, reply, rows, vendor, model):
     reason = REASONS[outcome]
     if reason == "completed" and not any(row["state_reason"] == "completed" for row in rows):
         return "No sub-issue was closed as `completed`, so the parent cannot be closed as completed."
-    reasons = counting_reasons(tick.gh_repo, issue)
+    reasons = counting_reasons(tick.env, tick.gh_repo, issue)
     if reasons is None:
         raise Deferred(GITHUB, f"#{issue}: its closing summary and close events cannot be read")
     if not reasons:
@@ -210,7 +226,7 @@ def close(tick, issue, outcome, reply, rows, vendor, model):
         # second summary, so a lost response is settled by the paginated read-back below.
         pr_helpers.gh("issue", "comment", issue, "-R", tick.gh_repo, "--body", summary_comment(issue, reason, reply, rows, vendor, model),
                       repeat=lambda result: False)
-        reasons = counting_reasons(tick.gh_repo, issue)
+        reasons = counting_reasons(tick.env, tick.gh_repo, issue)
         if not reasons:
             raise Deferred(GITHUB, f"#{issue}: the closing summary is not visible yet")
     if reasons != {reason}:
