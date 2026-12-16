@@ -41,7 +41,7 @@ import sys
 import tempfile
 import time
 
-from . import advisor, after_merge, agents, checkpoint, closing_check, dev, digest, eligibility, fix, fix_interrupt, handoff as owner_handoff, hooks as telemetry, inherit, intake, log_retention, maintenance, merge, names, needs_verify, notify, pick, pr as pr_helpers, pr_commands, pr_mirror, pr_contract, review, spec, statefile, tiers, tmp_sweep, vendors
+from . import advisor, after_merge, agents, checkpoint, closing_check, dev, digest, eligibility, fix, fix_interrupt, handoff as owner_handoff, handoff_upkeep, hooks as telemetry, inherit, intake, log_retention, maintenance, merge, names, needs_verify, notify, pick, pr as pr_helpers, pr_commands, pr_mirror, pr_contract, review, spec, statefile, tiers, tmp_sweep, vendors
 from .common import Deferred, RestoreFailed, git
 from .eligibility import open_blockers, priority_of
 
@@ -383,7 +383,7 @@ class Tick:
             return 2
         self.tried, self.flight, self.fix_stopped = set(), None, set()
         for step in (self.stopped_fixes, self.owner_commands, self.pending_openings, self.p0_pass, self.pending_reviews, self.pick_review, self.pick_fix,
-                     self.pick_issue):
+                     self.pick_upkeep, self.pick_issue):
             done = step()
             if done is not None:
                 return done
@@ -882,6 +882,19 @@ class Tick:
             self.notify(f"PR #{pr}: not taken for review",
                         f"Only trusted open, non-draft PRs from this repo, on a supported branch. {url}")
             return 80
+        if (wt := self.pr_worktree(pr, head_ref)) is None:
+            return 1
+        if ok == "agent":
+            self.notify(f"PR #{pr}: independent review resumes", url)
+            rc = self.review_loop(pr, wt, AGENT_BRANCH_REVIEW_NOTE, "agent", "pool", issue=issue)
+        else:
+            self.notify(f"PR #{pr}: an independent vendor reviews it", url)
+            rc = self.review_loop(pr, wt, AGENT_REVIEW_NOTE.format(issue=f" and issue #{issue}" if issue else ""), "agent", "pool", issue=issue)
+        return 75 if rc == 75 else 80
+
+    def pr_worktree(self, pr, head_ref, *, pull=True):
+        """Find or add the worktree on PR's branch, and fast-forward it when PULL is set.
+        None, logged, when it cannot be had."""
         wt = ""
         for candidate in sorted(glob.glob(str(self.wt_root / "*/"))):
             if git(candidate.rstrip("/"), "branch", "--show-current") == head_ref:
@@ -895,17 +908,11 @@ class Tick:
                                  log=self.log).returncode == 0
             if not added:
                 self.log(f"worktree for PR #{pr} ({head_ref}) failed")
-                return 1
-        if session.run_process(["git", "-C", wt, "pull", "-q", "--ff-only", "origin", head_ref]).returncode != 0:
+                return None
+        if pull and session.run_process(["git", "-C", wt, "pull", "-q", "--ff-only", "origin", head_ref]).returncode != 0:
             self.log(f"pull of {head_ref} failed")
-            return 1
-        if ok == "agent":
-            self.notify(f"PR #{pr}: independent review resumes", url)
-            rc = self.review_loop(pr, wt, AGENT_BRANCH_REVIEW_NOTE, "agent", "pool", issue=issue)
-        else:
-            self.notify(f"PR #{pr}: an independent vendor reviews it", url)
-            rc = self.review_loop(pr, wt, AGENT_REVIEW_NOTE.format(issue=f" and issue #{issue}" if issue else ""), "agent", "pool", issue=issue)
-        return 75 if rc == 75 else 80
+            return None
+        return wt
 
     # --- pick work: an agent PR the owner labelled agent-fix --------------------------------------
     def fix_push_episodes(self):
@@ -967,6 +974,76 @@ class Tick:
             if done is not None:
                 return done
         return None
+
+    # --- pick work: a PR handed to the owner that conflicts with its base (ADR 0048) --------------
+    def pick_upkeep(self):
+        """The handoff upkeep: each candidate gets the conflict fix, one review of the merge commit, a CI read
+        and one comment to the owner (baton.handoff_upkeep). It merges nothing and relabels nothing."""
+        if self.force_issue or self.force_review:
+            return None
+        if (stopped := self.stop_if_draining()) is not None:
+            return stopped
+        for pr, branch, head, checked in self.upkeep_candidates():
+            if (stopped := self.stop_if_draining()) is not None:
+                return stopped
+            self.tried.add(("upkeep", pr))
+            done = self.attempt(lambda pr=pr, branch=branch, head=head, checked=checked: self.upkeep_item(pr, branch, head, checked))
+            if done is not None:
+                return done
+        return None
+
+    def upkeep_candidates(self):
+        """(PR, branch, handed-off head, whether the PR head must still be that head), by number. A PR with an
+        upkeep state file is resumed whatever its labels say; a closed one loses the file. Else an open
+        ready-for-human PR that is DIRTY and was handed off as owner_review_paths at its current head, or one
+        whose conflict publish is saved for the head it was handed off at."""
+        state, found = str(self.state), {}
+        for pr in handoff_upkeep.saved_prs(state):
+            if self.force_pr and pr != self.force_pr:
+                continue
+            info = self.gh_json("pr", "view", pr, "-R", self.gh_repo, "--json", "state,headRefName")
+            if not isinstance(info, dict):
+                continue
+            if info.get("state") != "OPEN":
+                handoff_upkeep.drop(self.env, pr)
+                continue
+            found[pr] = (pr, info.get("headRefName") or "", "", False)
+        listed = self.gh_json("pr", "list", "-R", self.gh_repo, "--state", "open",
+                              "--search", "label:ready-for-human", "--limit", "100", "--json", "number,headRefName,headRefOid,mergeStateStatus") or []
+        for item in listed:
+            pr = str(item["number"])
+            if pr in found or (self.force_pr and pr != self.force_pr) or ("upkeep", pr) in self.tried:
+                continue
+            publish = handoff_upkeep.publish_record(state, pr, "head")
+            dirty = item.get("mergeStateStatus") == "DIRTY"
+            if not (dirty or publish):
+                continue
+            marker = owner_handoff.latest_marker(self.env, pr)
+            if not (marker and marker.reason == "owner_review_paths" and marker.head):
+                continue
+            current = marker.head == item.get("headRefOid")
+            if (dirty and current) or marker.head == publish:
+                found[pr] = (pr, item["headRefName"], marker.head, current)
+        return [found[pr] for pr in sorted(found, key=int)]
+
+    def upkeep_item(self, pr, branch, head, checked):
+        from . import conflict_fix
+        self.active["pr"] = pr
+
+        def prepare(expected):
+            """The PR worktree on its branch at EXPECTED (any head when empty)."""
+            # Pass a recorded merge through intact so the conflict fixer can check ownership and recover it.
+            recovering = bool(expected and conflict_fix.merge_state(self.state, pr).is_file())
+            if (wt := self.pr_worktree(pr, branch, pull=not recovering)) is None:
+                return None
+            if ((expected and git(wt, "rev-parse", "HEAD") != expected)
+                    or git(wt, "symbolic-ref", "--short", "-q", "HEAD") != branch
+                    or not recovering and git(wt, "status", "--porcelain") != ""):
+                self.log(f"PR #{pr}: upkeep skipped: the worktree is not clean on {branch} at the expected head")
+                return None
+            return wt
+        handoff_upkeep.run(self.env, self.hooks("", pr), pr, head, lambda expected: prepare(expected if checked else ""))
+        return 0
 
     def fix_item(self, pr, head_ref):
         self.active["reply_fix"] = self.active["pr"] = str(pr)

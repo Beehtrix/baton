@@ -999,6 +999,12 @@ def handed_off_marker(comments, owner):
     return found
 
 
+def latest_marker(env, number):
+    """handed_off_marker of NUMBER's comments; None when there is none or they cannot be read."""
+    history, _ = _comment_history(env, number)
+    return None if history is None else handed_off_marker(history, env.repo.owner)
+
+
 def _post_reason(env, reason, entry, *, kind, number, why, decision, head="", unposted=None):
     """Comment why NUMBER is handed to the owner (#391). Never blocks the handoff. True when the comment
     is up (or was already the last one), False when it could not be read or posted."""

@@ -69,6 +69,10 @@ def publish_state(state, pr):
     return Path(state, f"conflict-publish-{pr}")
 
 
+def merge_state(state, pr):
+    return Path(state, f"conflict-merge-{pr}")
+
+
 def note_state(state, pr):
     return Path(state, f"conflict-upkeep-note-{pr}")
 
@@ -196,7 +200,7 @@ class ConflictFix:
 
     @property
     def merge_state(self):
-        return Path(self.merger.state, f"conflict-merge-{self.pr}")
+        return merge_state(self.merger.state, self.pr)
 
     @property
     def merge_subject(self):
