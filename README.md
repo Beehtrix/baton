@@ -43,7 +43,9 @@ first thing it finds, in this order:
 
 **Priority.** The labels `P0`, `P1`, `P2` and `P3` (any letter case) on an issue order its
 repository's queue: `P0` first, then by issue number within one priority. An issue with none ranks
-after `P3`; with several, the highest counts. Create the labels in each repository you want to use them
+after `P3`; with several, the highest counts. A sub-issue without a `P` label of its own takes the
+priority of the nearest labelled ancestor on the path its authorization is inherited through; its own
+label always wins. Create the labels in each repository you want to use them
 in. Priority never makes an issue a candidate: `ready-for-agent`, the excluded
 labels, open blockers and owner authorization still decide that. Work already on a PR goes before a
 new issue, and `max_pending_prs` limits new issues, with one exception: `P0`, for urgent bugs. A
@@ -53,7 +55,8 @@ running step is never interrupted, and a `P0` that cannot run now does not hold 
 Under `baton serve`, priority is global across repositories: when free slots are contended the
 supervisor lists each due repository and starts the best ready work first (`P0` anywhere before
 `P1`, and so on). Work already in progress competes there too, at the priority of the issue behind
-it (read from its `agent/issue-N` branch or saved spec step; no label ranks after `P3`): a strictly
+it (read from its `agent/issue-N` branch or saved spec step; the same own-or-ancestor label, and none
+ranks after `P3`): a strictly
 higher-priority new issue in another repository starts before that waiting step, and at equal
 priority the in-flight work goes first. Between new issues of equal priority, each repository's
 `weight` (an integer ≥ 1 in `[[repos]]`, default 1; higher first) decides, then rotation; it comes

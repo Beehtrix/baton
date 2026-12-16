@@ -2,7 +2,7 @@
 recheck, manual entry and dev recovery."""
 import pytest
 from test_inherit import child_body, leftover, leftover_plan
-from test_tick import ctx, env, issue, issues, label_event, label_history  # noqa: F401  (fixtures)
+from test_tick import checkpoint, ctx, env, issue, issues, label_event, label_history, queue  # noqa: F401 (fixtures)
 
 from baton import dev, spec, tick
 
@@ -126,3 +126,94 @@ def test_a_marked_child_with_a_saved_run_is_not_resumed_through_pick_issue(ctx, 
     assert not t.resumable_child("11") and t.saved_child_runs() == []
     t.pick_issue()
     assert interrupted == []
+
+
+def prioritized_world(ctx, monkeypatch, parent_labels, *, wip=()):
+    """Parent 7 with the labels PARENT_LABELS and its unlabelled sub-issue 11."""
+    inherited_world(ctx, monkeypatch)
+    parent = issue(7, labels=parent_labels)
+    wip_issues = {number: issue(number, labels=["agent-wip"]) for number in wip}
+
+    def listing(args):
+        if "P0" in args:
+            return [parent] if "P0" in parent_labels else []
+        if "agent-wip" in args:
+            return list(wip_issues.values())
+        if "ready-for-agent" in args:
+            return [parent]
+        return [parent, *wip_issues.values()]
+
+    def view(args):
+        number = int(args[2])
+        current = parent if number == 7 else wip_issues.get(number)
+        return {**child_view(args), **current} if current is not None else child_view(args)
+
+    ctx.gh.answers["issue list"] = listing
+    child_view = ctx.gh.answers["issue view"]
+    ctx.gh.answers["issue view"] = view
+
+
+def test_a_forced_run_of_an_unlabelled_sub_issue_logs_the_ancestors_priority(ctx, monkeypatch):
+    prioritized_world(ctx, monkeypatch, ("ready-for-agent", "P1"))
+    ctx.gh.answers["pr list"] = ""
+    monkeypatch.setattr(dev, "run", lambda t, n: 80)
+    t = ctx.make("11")
+    assert t.forced_issue() == "11"
+    t.start("11")
+    assert "#11: starting (P1)" in ctx.log()
+
+
+def test_an_inherited_p0_sub_issue_is_a_p0_issue_for_the_preemption(ctx, monkeypatch):
+    prioritized_world(ctx, monkeypatch, ("ready-for-agent", "P0"))
+    assert ctx.make().p0_issues() == {"7", "11"}
+
+
+def test_without_a_p0_label_anywhere_the_p0_probe_reads_nothing_more(ctx, monkeypatch):
+    prioritized_world(ctx, monkeypatch, ("ready-for-agent", "P1"))
+    assert ctx.make().p0_issues() == set()
+    assert not ctx.gh.ran("api")
+
+
+def test_p0_pass_hands_the_inherited_p0_sub_issue_to_its_steps(ctx, monkeypatch):
+    prioritized_world(ctx, monkeypatch, ("ready-for-agent", "P0"))
+    seen = []
+    for step in ("pending_reviews", "pick_fix", "resume_specs", "start_p0"):
+        monkeypatch.setattr(tick.Tick, step, lambda self, only, step=step: seen.append((step, set(only))))
+    ctx.make().p0_pass()
+    assert seen[0] == ("pending_reviews", {"7", "11"})
+
+
+def test_p0_pass_resumes_an_in_flight_sub_issue_before_an_earlier_checkpoint(ctx, monkeypatch):
+    prioritized_world(ctx, monkeypatch, ("ready-for-agent", "P0"), wip=(5, 11))
+    ctx.gh.answers["pr list"] = [
+        {"number": 20, "headRefName": "agent/issue-5", "labels": []},
+        {"number": 30, "headRefName": "agent/issue-11", "labels": [{"name": "agent-review"}]},
+    ]
+    checkpoint(ctx, pr="20", ISSUE="5")
+    checkpoint(ctx, pr="30", ISSUE="11")
+    resumed = []
+    monkeypatch.setattr(tick.Tick, "pending_review", lambda self, path, posts: resumed.append(path.name) or 1)
+    t = ctx.make()
+    assert t.candidates() == []
+    assert t.p0_issues() == {"7", "11"}
+    assert t.p0_pass() == 1
+    assert resumed == ["review-pending-30"]
+
+
+def test_p0_pass_starts_an_inherited_p0_sub_issue_at_the_cap(ctx, monkeypatch, queue):
+    prioritized_world(ctx, monkeypatch, ("ready-for-agent", "P0"), wip=(5,))
+    ctx.gh.answers["pr list"] = [
+        {"number": 20, "headRefName": "agent/issue-5", "labels": [{"name": "agent-review"}]},
+    ]
+    t = ctx.make()
+    assert t.next_issue() == ""
+    assert "cap 1" in ctx.log()
+    ctx.make().p0_pass()
+    assert queue.ran == ["dev 11"]
+
+
+def test_p0_pass_keeps_only_explicit_p0_issues_if_prs_cannot_be_read(ctx, monkeypatch):
+    prioritized_world(ctx, monkeypatch, ("ready-for-agent", "P0"))
+    ctx.gh.fails.add("pr list")
+    assert ctx.make().p0_issues() == {"7"}
+    assert "could not read the inherited P0 issues" in ctx.log()

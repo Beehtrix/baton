@@ -741,7 +741,8 @@ class Tick:
             return True
         if self.flight is None:
             prs = eligibility.list_open_prs(self.gh_json, self.gh_repo)
-            self.flight = eligibility.in_flight_items(self.gh_json, self.gh_repo, self.state, prs)
+            self.flight = eligibility.in_flight_items(self.gh_json, self.gh_repo, self.state, prs,
+                                                    owner=self.owner)
         ranks = [item.rank for item in self.flight if (item.kind, item.number) == (kind, str(number))]
         if eligibility.NEVER in ranks:
             return True
@@ -1332,7 +1333,8 @@ class Tick:
             print(f"#{self.force_issue} not started: its labels and blockers cannot be read", file=sys.stderr)
             raise Stop(2)
         label_names = [label["name"] for label in labels["labels"]]
-        self.priorities[self.force_issue] = priority_of(label_names)
+        self.priorities[self.force_issue] = eligibility.effective_priority(
+            self.gh_json, self.gh_repo, self.force_issue, self.owner, label_names)
         if "needs-verify" in label_names:
             print(f"#{self.force_issue} is labelled needs-verify (ADR 0031): it waits for the owner and is never run; "
                   "close it, or open a new issue for what is wrong", file=sys.stderr)
@@ -1584,14 +1586,30 @@ class Tick:
         return [candidate.number for candidate in ready]
 
     def p0_issues(self):
-        """The open issues labelled P0 (the cheap probe); none when the listing fails."""
+        """The open issues of rank P0: the ones labelled P0 (the cheap probe), plus, when there are any, the
+        candidates and in-flight issues that inherit P0 (ADR 0055); none when the probe fails."""
         listed = self.gh_json("issue", "list", "-R", self.gh_repo, "--state", "open", "--label", "P0", "--limit", "1000",
                               "--json", "number,labels")
         if not isinstance(listed, list):
             self.log("could not list open P0 issues; no P0 preemption this tick")
             return set()
-        return {str(i["number"]) for i in listed
-                if priority_of(label["name"] for label in i.get("labels") or []) == 0}
+        found = {str(i["number"]) for i in listed
+                 if priority_of(label["name"] for label in i.get("labels") or []) == 0}
+        if not found:   # an inherited P0 has a P0-labelled ancestor, so none is labelled: none inherits
+            return found
+        try:
+            ready = eligibility.ready_candidates(self.gh_json, self.gh_repo, owner=self.owner, log=self.log)
+            prs = eligibility.list_open_prs(self.gh_json, self.gh_repo)
+            if ready is not None and prs is not None:
+                items = eligibility.in_flight_items(self.gh_json, self.gh_repo, self.state, prs, owner=self.owner)
+                if all(item.rank is not None for item in items):
+                    return found | {str(c.number) for c in ready if c.priority == 0} | {
+                        item.issue for item in items if item.rank == 0 and item.issue}
+        except Exception as error:
+            self.log(f"could not read the inherited P0 issues ({type(error).__name__}); the labelled ones only")
+            return found
+        self.log("could not read the inherited P0 issues; the labelled ones only")
+        return found
 
 
 def rotation(names, last):
