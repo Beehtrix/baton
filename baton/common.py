@@ -639,7 +639,7 @@ def _abort_for(cwd, found):
 
 def restore_run(cwd, ref, head, *, clean=True):
     """Put CWD back on REF (`refs/heads/<branch>`; "HEAD" or "" when it started detached) at HEAD,
-    clean, with no git operation in progress. "" on success, else the check that failed. Nothing
+    clean unless CLEAN is false, with no git operation in progress. "" on success, else the check that failed. Nothing
     is aborted, checked out or reset once a probe fails; operation state is never deleted by hand."""
     try:
         found, aborts = git_operations(cwd), 0

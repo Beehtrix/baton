@@ -155,9 +155,13 @@ def _relative(name):
     return Path(name)
 
 
+def _checkpoint_git_path(wt, name):
+    path = _checkpoint_git(wt, "rev-parse", "--path-format=absolute", "--git-path", name)
+    return Path(os.fsdecode(path.removesuffix(b"\n")))
+
+
 def _checkpoint_index(wt):
-    path = Path(os.fsdecode(_checkpoint_git(wt, "rev-parse", "--path-format=absolute",
-                                          "--git-path", "index").removesuffix(b"\n")))
+    path = _checkpoint_git_path(wt, "index")
     if Path(f"{path}.lock").exists() or not stat.S_ISREG(path.lstat().st_mode):
         raise Failed("unsupported index file")
     return path
@@ -234,7 +238,8 @@ def verify_worktree(wt, saved):
     wt = Path(wt)
     try:
         if (git(wt, "rev-parse", "--symbolic-full-name", "HEAD") != saved.ref
-                or git(wt, "rev-parse", "HEAD") != saved.head or git_operations(wt)):
+                or git(wt, "rev-parse", "HEAD") != saved.head or git_operations(wt)
+                or _checkpoint_git_path(wt, "BISECT_START").exists()):
             raise Failed("checkpoint branch, HEAD or operation differs")
         if _checkpoint_index(wt).read_bytes() != saved.index:
             raise Failed("checkpoint index differs")
@@ -250,7 +255,9 @@ def capture_worktree(wt, ref, head):
     """Keep raw index and file bytes in memory. Never save provisioned contents."""
     wt = Path(wt)
     try:
-        if git_operations(wt):
+        if _checkpoint_git(wt, "rev-parse", "--show-prefix").removesuffix(b"\n"):
+            raise Failed("the dispatch directory is not the worktree root")
+        if git_operations(wt) or _checkpoint_git_path(wt, "BISECT_START").exists():
             raise Failed("a Git operation is in progress")
         if _checkpoint_git(wt, "rev-parse", "--shared-index-path").strip():
             raise Failed("split index is unsupported")
@@ -316,6 +323,8 @@ def restore_worktree(wt, saved):
     held = {}
     holding = None
     try:
+        if _checkpoint_git_path(wt, "BISECT_START").exists():
+            raise Failed("a Git bisect is in progress")
         if any(_provisioned_entry(wt, name) != entry for name, entry in saved.provisioned.items()):
             raise Failed("provisioned file changed before restore")
         index = _checkpoint_index(wt)

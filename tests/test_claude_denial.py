@@ -263,11 +263,13 @@ def test_continuation_restores_path_type_and_cleans_using_entry_ignore_rules(run
     assert not (wt / "worker.tmp").exists()
 
 
-@pytest.mark.parametrize("state", ["operation", "submodule", "tracked provisioned", "hardlink"])
+@pytest.mark.parametrize("state", ["operation", "bisect", "submodule", "tracked provisioned", "hardlink"])
 def test_unsupported_continuation_never_launches(runner, fake, continuation, state):
     wt = continuation
     if state == "operation":
         (wt / ".git/MERGE_HEAD").write_text(git(wt, "rev-parse", "HEAD") + "\n")
+    elif state == "bisect":
+        git(wt, "bisect", "start")
     elif state == "submodule":
         git(wt, "update-index", "--add", "--cacheinfo", f"160000,{git(wt, 'rev-parse', 'HEAD')},sub")
         (wt / "sub").mkdir()
@@ -278,6 +280,16 @@ def test_unsupported_continuation_never_launches(runner, fake, continuation, sta
         (wt / "hardlink").hardlink_to(wt / "edit")
     out = run(runner, preserve_worktree=True)
     assert out["status"] == "failure" and "capture" in out["outcome"]
+    assert fake.prompts() == []
+
+
+def test_continuation_refuses_a_subdirectory_as_worktree_root(runner, fake):
+    subdirectory = runner.worktree / "subdir"
+    subdirectory.mkdir()
+    fake.plans(dict(stream=stream(READY)))
+    out = dispatch.dispatch("claude", "dev", "PROMPT", "t", subdirectory, env=runner.env,
+                            preserve_worktree=True)
+    assert out["status"] == "failure" and "worktree root" in out["outcome"]
     assert fake.prompts() == []
 
 
