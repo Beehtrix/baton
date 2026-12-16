@@ -22,10 +22,12 @@ def test_ambient_scheduler_variables_do_not_leak_to_tools(tmp_path):
     c = load(FULL, home=tmp_path)
     env = child_environment(c, {'PATH': f'{FULL.parent}/.venv/bin:/usr/bin', 'MODEL_CODEX_DEV': 'wrong',
         'QUOTA_CAP_CLAUDE': '0', 'PREFER_DEV': 'wrong', 'BATON_CHAIN': '5', 'GH_TOKEN': 'credential',
-        'PYTHONPATH': 'wrong', 'VIRTUAL_ENV': 'wrong', 'APP_SECRET_KEY': 'old-secret'})
+        'PYTHONPATH': 'wrong', 'VIRTUAL_ENV': 'wrong', 'APP_SECRET_KEY': 'old-secret',
+        'SCAN_AREAS_TEXT': 'tool input'})
     assert all(k not in env for k in ('MODEL_CODEX_DEV','QUOTA_CAP_CLAUDE','PREFER_DEV','BATON_CHAIN',
                                      'PYTHONPATH','VIRTUAL_ENV','APP_SECRET_KEY'))
     assert env['GH_TOKEN'] == 'credential' and f'{FULL.parent}/.venv/bin' not in env['PATH']
+    assert env['SCAN_AREAS_TEXT'] == 'tool input'
 
 
 def test_runtime_is_distinct_per_invocation():

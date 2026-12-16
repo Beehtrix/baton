@@ -6,8 +6,8 @@ directory, never its parent, which holds the runner's own records. The sweep scr
 removes what finished tasks left, by the names below.
 """
 
-# What follows "<kind>-<number>[-<round>]". A spec or scan path is a base the agent adds suffixes to.
-SUFFIXES = {"dev": ".pr.md", "spec": "", "scan": ""}
+# What follows "<kind>-<number>[-<round>]". A spec path is a base the agent adds suffixes to.
+SUFFIXES = {"dev": ".pr.md", "spec": ""}
 
 
 def directory(dirs):
@@ -17,6 +17,6 @@ def directory(dirs):
 
 
 def path(dirs, kind, number, round=None):
-    """The file of one run: KIND of issue or PR NUMBER (a scan: its timestamp)."""
+    """The file of one run: KIND of issue or PR NUMBER."""
     stem = f"{kind}-{number}" if round is None else f"{kind}-{number}-{round}"
     return directory(dirs) / (stem + SUFFIXES.get(kind, ".md"))

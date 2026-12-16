@@ -73,7 +73,7 @@ def child_environment(config: Config, ambient: Mapping[str, str], repo=None) -> 
     repo = repo or config.repos[0]
     internal = {field.name.upper() for section in (config.paths, config.scheduling, repo, config.models, config.quota)
                 for field in fields(section) if field.name not in ('env', 'areas')}
-    internal.update({'OWNER', 'SELF_DIR', 'SCAN_AREAS_TEXT', 'MATT_SKILLS_DIR', 'ISSUE', 'PR', 'ROUND',
+    internal.update({'OWNER', 'SELF_DIR', 'MATT_SKILLS_DIR', 'ISSUE', 'PR', 'ROUND',
                      'FIXED_BY', 'MANUAL', 'CODEX_SHOTS_DIR', 'BATON_RUN_SH', 'BATON_CHAIN', 'BATON_TELEMETRY_ITEM'})
     env = {key: value for key, value in ambient.items()
            if key not in internal and not key.startswith(('PREFER_', 'MODEL_CODEX_', 'EFFORT_CODEX_',
