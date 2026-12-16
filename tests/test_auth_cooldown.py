@@ -2,6 +2,7 @@
 auth-expired vendor, and only a login check changes the credential or ends the cooldown."""
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,6 +57,35 @@ def test_a_probe_that_finds_no_working_login_leaves_the_auth_cooldown(gh, tmp_pa
     assert _credential(state, 'claude') == 'auth_expired'
     assert vendor_policy.quota_cooldown(str(state), 'claude', c.models.busy_minutes, time.time()) is None
     assert not any('logged in again' in line for line in log(tmp_path))
+
+
+def test_denied_access_is_probed_at_a_fixed_slower_interval(gh, monkeypatch):
+    from baton import quota, quota_worker
+
+    config = _worker_config('claude')
+    state = config.paths.state
+    state.mkdir(parents=True, exist_ok=True)
+    now = int(time.time())
+    quota.credential(state, 'claude', 'auth_denied', now)
+    quarter = config.quota.quota_cooldown_probe_minutes * 60
+    attempts = []
+
+    def probe(state_dir, logs, vendor, model, *, needed):
+        if not needed():
+            return False
+        attempts.append(now)
+        quota.mark_probed(state_dir, vendor, now)
+        quota.credential(state_dir, vendor, 'probe_failed', now)
+        return True
+
+    monkeypatch.setattr(quota_worker, 'time', SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(quota_worker.settle, 'probe', probe)
+    denied_at = now
+    for quarters, expected in ((0, 0), (1, 0), (4, 1), (5, 1), (7, 1), (8, 2)):
+        now = denied_at + quarters * quarter
+        quota_worker.run(config)
+        assert len(attempts) == expected
+
 
 
 def _real_grok(monkeypatch, mode, fake_billing):

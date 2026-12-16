@@ -238,7 +238,7 @@ def analyze(config, analyst, prompt, workspace, facts):
                                              cooldown_hours=config.scheduling.cooldown_hours)
         if classified == 'busy':
             until = int(time.time()) + config.models.busy_minutes * 60
-        if classified in ('auth', 'quota', 'busy'):
+        if classified in ('auth', 'auth_denied', 'quota', 'busy'):
             status = classified
             diagnostics['cooldown_until'] = until
     result = dict(state=status, usage=usage, actual_model=actual, actual_models=models,

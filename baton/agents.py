@@ -9,7 +9,7 @@ agent_run): run counts, cooldown files, quota snapshots, Telegram, telemetry, lo
 
 CLI (JSON on stdout):
     run --vendor V --role R --cwd DIR --log FILE --minutes N [...] < prompt
-        exit 0 success, 1 failure/timeout, 75 quota/busy/auth
+        exit 0 success, 1 failure/timeout, 75 quota/busy/auth/auth_denied
     preflight --vendor V [--role R] exit 1 with the failed outcome when V cannot run
     classify --vendor V --rc N --log FILE [--outcome O]
     deadline TEXT                   the epoch a quota error says it resets
@@ -45,7 +45,7 @@ def renamed_vendors():
     """(old, new) for each alias whose target is registered and whose old id is not."""
     return [(old, new) for old, new in VENDOR_ALIASES.items() if new in ADAPTERS and old not in ADAPTERS]
 
-STATUSES = ("success", "failure", "timeout", "quota", "busy", "auth")
+STATUSES = ("success", "failure", "timeout", "quota", "busy", "auth", "auth_denied")
 
 # Quota phrases live on each adapter (QUOTA_ERROR) so a disabled vendor still classifies
 # historical logs. Authentication is classified before quota. An auth failure is handled
@@ -85,7 +85,7 @@ class RunResult:
 
     @property
     def exit_code(self):
-        return {"success": 0, "quota": 75, "busy": 75, "auth": 75}.get(self.status, 1)
+        return {"success": 0, "quota": 75, "busy": 75, "auth": 75, "auth_denied": 75}.get(self.status, 1)
 
 
 def _diagnostic_events(text):
@@ -216,6 +216,9 @@ def classify(vendor, rc, log_text, outcome="", cooldown_hours=COOLDOWN_HOURS, no
         found = "\n".join(part for part in (found, extract(log_text)) if part)
     if rc in (124, 137):
         return "timeout", None
+    access_denied = getattr(ADAPTERS[vendor], "ACCESS_DENIED", None)
+    if access_denied and re.search(access_denied, found, re.I):
+        return "auth_denied", None
     if re.search(AUTH, found, re.I):
         return "auth", int(time.time()) + cooldown_hours * 3600
     if re.search(ADAPTERS[vendor].QUOTA_ERROR, found, re.I):

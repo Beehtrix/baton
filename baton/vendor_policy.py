@@ -11,6 +11,7 @@ from . import agents, quota, statefile, vendor_state
 
 
 SHORT, LONG = 'short', 'long'
+AUTH_FAILURES = {"auth": "auth_expired", "auth_denied": "auth_denied"}
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,8 @@ def stale_horizon(state, settings, vendor, now):
 
 
 def availability(state, settings, vendor, now, *, strict=False):
+    if quota.credential_denied(state, vendor):
+        return Availability('credential_unavailable', 'provider denied account access', horizon=LONG)
     if (until := cooldown_until(state, vendor, now)) is not None:
         return Availability('vendor_cooldown', cooldown(state, vendor, now),
                             horizon=cooldown_horizon(state, settings, vendor, until, now))
@@ -185,8 +188,8 @@ def observe_failure(state, vendor, result, now):
     """Persist explicit vendor failures using the existing global gate file formats.
     Safe beside other runs of the vendor; analysis never emits workload notifications.
     """
-    if result['state'] == 'auth':
-        quota.credential(state, vendor, 'auth_expired', now)
+    if credential := AUTH_FAILURES.get(result['state']):
+        quota.credential(state, vendor, credential, now)
     until = result.get('cooldown_until')
     if result['state'] in ('auth', 'quota', 'busy') and type(until) is int and until > now:
         rest_failed(state, vendor, result['state'], until, now)

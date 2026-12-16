@@ -78,14 +78,21 @@ def settle(state, vendor, status, rc, log, tag, deadline="", outcome="", credent
     """How a run ended: (exit code, outcome, defer reason). A quota, a busy vendor or an
     expired login rests the vendor until DEADLINE and defers the item (75); another
     failure rewrites OUTCOME as "RESULT: failed VENDOR STATUS ..." (1)."""
-    if credential and status in ("auth", "success"):
-        record_credential(state, vendor, "auth_expired" if status == "auth" else "authenticated")
+    observed = vendor_policy.AUTH_FAILURES.get(status, "authenticated" if status == "success" else "")
+    if credential and observed:
+        record_credential(state, vendor, observed)
     record_quota(state, vendor, log)
     cooldown = vendor_policy.cooldown_path(state, vendor)
     if status in ("auth", "quota", "busy"):
         parsed, deadline = deadline, vendor_policy.rest_failed(state, vendor, status, deadline, time.time())
         if status == "quota" and deadline != parsed:
             notify.log(f"{tag}: {vendor} quota windows reset by epoch {deadline}, before the error text's {parsed or 'none'}")
+    if status == "auth_denied":
+        reason = "provider denied account access"
+        notify.log(f"{tag}: vendor={vendor} outcome={status} rc={rc}")
+        notify.notify(f"{tag}: {vendor} access denied",
+                      f"Work will use another eligible vendor until access is verified.{f' See {log}' if log else ''}")
+        return 75, outcome, reason
     if status == "auth":
         notify.log(f"{tag}: vendor={vendor} outcome=auth rc={rc} retry={deadline} {outcome}")
         notify.notify(f"{tag}: {vendor} auth failure", f"Log {vendor} in again on the runner host, then rm {cooldown} "
@@ -169,18 +176,19 @@ def _probe(state, logs, vendor, model, settings=None):
         hooks.end(probe_run, "success" if rc == 0 else "failure", str(capture))   # usage and actual model, while it exists
         record_quota(state, vendor, str(capture))
         text = read(capture)
-        if re.search(PROBE_AUTH, text, re.I):
+        status, until = agents.classify(vendor, rc, text)
+        if status == "auth_denied":
+            result = vendor_policy.AUTH_FAILURES[status]
+        elif re.search(PROBE_AUTH, text, re.I):
             result = "auth_expired"
         else:
             result = "authenticated" if rc == 0 else "probe_failed"
         record_credential(state, vendor, result)
-        if result == "probe_failed":
+        if result == "probe_failed" and status == "quota":
             # An exhausted account answers a probe with its quota error and no windows; only the
             # error's reset ends the wait, so rest as a failed run would.
-            status, until = agents.classify(vendor, rc, text)
-            if status == "quota":
-                until = vendor_policy.rest_failed(state, vendor, status, until, time.time())
-                notify.log(f"quota probe {vendor}: quota exhausted; cooldown until epoch {until}")
+            until = vendor_policy.rest_failed(state, vendor, status, until, time.time())
+            notify.log(f"quota probe {vendor}: quota exhausted; cooldown until epoch {until}")
         kept = ""
         if result != "authenticated" and text:
             kept = Path(logs, f"{time.strftime('%F-%H%M%S')}-quota-probe-{vendor}.jsonl")

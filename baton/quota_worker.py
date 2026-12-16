@@ -34,6 +34,15 @@ def run(config):
                 now = time.time()
                 allowed.clear()
                 read = quota.reading(state, vendor, now, settings.quota_stale_minutes)
+                denied_at = quota.credential_denied_at(state, vendor)
+                if denied_at is not None:
+                    interval = 4 * settings.quota_cooldown_probe_minutes * 60
+                    if now - max(denied_at, read.probed_at) < interval:
+                        return False
+                    # Reserve the attempt under the probe lock before starting the CLI.
+                    quota.mark_probed(state, vendor, now)
+                    allowed["access_denied"] = True
+                    return True
                 resting = vendor_policy.quota_cooldown(state, vendor, config.models.busy_minutes, now)
                 until = vendor_policy.cooldown_until(state, vendor, now)
                 auth = resting is None and until is not None and quota.credential_expired(state, vendor)
@@ -80,7 +89,7 @@ def run(config):
                                                   for w in read.snapshot['windows'].values())
                     if refreshed:
                         path.unlink(missing_ok=True)
-                elif fresh:
+                elif fresh or (allowed.get("access_denied") and quota.credential_verified_since(state, vendor, began)):
                     # A normal call can also recover a previously failed probe.
                     path.unlink(missing_ok=True)
                 if attempted and 'cooldown' in allowed and vendor_policy.end_quota_cooldown(

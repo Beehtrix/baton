@@ -178,9 +178,9 @@ def mark_probed(state, vendor, now):
 
 
 def credential(state, vendor, result, now):
-    """Persist the latest credential check; auth expiry stays visible until success."""
+    """Persist a credential check, retaining explicit access denial until a check succeeds."""
     if vendor not in agents.ADAPTERS or result not in (
-            "authenticated", "auth_expired", "probe_failed"):
+            "authenticated", "auth_expired", "auth_denied", "probe_failed"):
         raise ValueError("invalid credential result")
     path = vendor_state.credential(state, vendor)
     with locked(state, vendor):
@@ -188,6 +188,8 @@ def credential(state, vendor, result, now):
             previous = json.loads(path.read_text()) if path.exists() else {}
         except ValueError:
             previous = {}
+        if previous.get("result") == "auth_denied" and result not in ("auth_denied", "authenticated"):
+            return   # only confirmed access clears an explicit provider denial
         if result == "probe_failed" and previous.get('result') == "auth_expired":
             from . import vendor_policy   # function-level: vendor_policy imports this module
             if vendor_policy.cooldown_until(state, vendor, now) is not None:
@@ -213,12 +215,30 @@ def credential_verified_since(state, vendor, since):
         return False
 
 
-def credential_expired(state, vendor):
-    """The latest credential check found VENDOR logged out (a failed auth, not a failed probe)."""
+def credential_observation(state, vendor):
     try:
-        return json.loads(vendor_state.credential(state, vendor).read_text()).get('result') == 'auth_expired'
-    except (OSError, ValueError, TypeError, AttributeError):
-        return False
+        row = json.loads(vendor_state.credential(state, vendor).read_text())
+        return row if isinstance(row, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def credential_expired(state, vendor):
+    """The latest credential check found VENDOR logged out."""
+    return credential_observation(state, vendor).get("result") == "auth_expired"
+
+
+def credential_denied(state, vendor):
+    """The provider rejected access independently of the credential's expiry."""
+    return credential_denied_at(state, vendor) is not None
+
+
+def credential_denied_at(state, vendor):
+    row = credential_observation(state, vendor)
+    if row.get("result") != "auth_denied":
+        return None
+    observed = row.get("observed_at")
+    return observed if type(observed) in (int, float) else 0
 
 
 def stale(state, vendor, now, minutes):

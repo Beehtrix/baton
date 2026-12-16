@@ -694,6 +694,8 @@ def claude_unavailable(env):
         until = None
     if until:
         return f"claude cooldown until epoch {int(until)}"
+    if quota.credential_denied(state, "claude"):
+        return "claude provider denied account access"
     if quota.credential_expired(state, "claude"):
         return "claude credential expired"
     snapshot = quota.reading(state, "claude", now, env.config.quota.quota_stale_minutes).snapshot
@@ -724,7 +726,7 @@ def account_claude(env, status, rc, output, error_text, valid):
                                             cooldown_hours=env.config.scheduling.cooldown_hours)
         if classified == "busy":
             until = int(time.time()) + env.config.models.busy_minutes * 60
-        if classified in ("auth", "quota", "busy"):
+        if classified in ("auth", "auth_denied", "quota", "busy"):
             vendor_policy.observe_failure(state, "claude", {"state": classified, "cooldown_until": until},
                                           time.time())
     except errors as error:

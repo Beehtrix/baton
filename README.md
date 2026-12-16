@@ -107,6 +107,10 @@ from the vendors' CLIs, refreshed by a one-turn probe run when older than `quota
 failure is probed every `quota_cooldown_probe_minutes` (default 30), and the rest ends early when the
 probe shows its quota back. A vendor resting after an auth failure is probed every
 `quota_auth_probe_minutes` (default 30), and the rest ends early when its login works again.
+When the provider explicitly denies account access, the vendor stays out of the workload pool and
+is probed once every four quota cooldown probe intervals (120 minutes by default). The interval
+starts at the denial or the last probe, whichever is later. A successful access check restores
+eligibility, and an inconclusive probe leaves the vendor out of the pool.
 
 The fixer of a review round's findings is the vendor with the highest burn rate among all that may
 fix, pool and extra alike, even when it wrote the PR; rates within 5% follow the fixer preference,

@@ -23,6 +23,9 @@ KEY = "CLAUDE_CODE_OAUTH_TOKEN"
 TOKEN = "sk-ant-oat01-MARKER-255-token"
 CLAUDE_TABLE = '[vendors.claude]\nadapter = "claude"\n'
 
+ORG_DENIED = json.dumps({"type": "assistant", "error": "oauth_org_not_allowed",
+                         "message": {"model": "<synthetic>", "content": []}}) + "\n"
+
 
 def private(path, text, mode=0o600):
     path.write_text(text)
@@ -71,9 +74,10 @@ def host(tmp_path, monkeypatch):
         def plan(self, **plan):
             (fake / "plan.json").write_text(json.dumps(plan))
 
-        def dispatch(self, vendor="claude", role="review"):
-            self.plan(stream=CODEX_STREAM if vendor == "codex" else STUB_STREAM if vendor == "stub"
-                      else claude_stream("fine\nREVIEW: pass"))
+        def dispatch(self, vendor="claude", role="review", **plan):
+            stream = CODEX_STREAM if vendor == "codex" else STUB_STREAM if vendor == "stub" else claude_stream(
+                "fine\nREVIEW: pass")
+            self.plan(**({"stream": stream} | plan))
             return dispatch.dispatch(vendor, role, "p", "t", str(wt), settings=str(Path(dispatch.__file__).resolve().parents[1] / "bin" / "settings.json"),
                                      output=str(tmp_path / "out.md"), env=self.session)
 
@@ -160,7 +164,40 @@ def test_a_bad_env_file_settles_claude_as_auth_without_starting_it(host, mode):
     assert json.loads((host.state / "credential-claude.json").read_text())["result"] == "auth_expired"
 
 
+def test_an_organization_denial_defers_spec_revision_to_another_model(host):
+    out = host.dispatch(role="spec", stream=ORG_DENIED, rc=1)
+    assert out["rc"] == 75
+    chosen = pick.choose(host.session, "reviser", "pool", "contrib", ["claude", "codex"],
+                         exclude="codex", other_model="gpt-review")
+    assert chosen == "codex"
+    assert host.called() == ["claude"]
+
+
+def test_a_dispatched_step_rechecks_access_before_starting_claude(host):
+    host.dispatch(role="spec", stream=ORG_DENIED, rc=1)
+    out = host.dispatch(role="spec")
+    assert (out["rc"], out["status"]) == (75, "deferred")
+    assert host.called() == ["claude"]
+
+
 # --- quota probe -------------------------------------------------------------------------------
+
+
+def test_a_probe_keeps_claude_unavailable_until_access_works(host):
+    def probe(**plan):
+        host.plan(**plan)
+        settle.probe(str(host.state), str(host.logs), "claude", "haiku")
+
+    def choose():
+        return pick.choose(host.session, "dev", "claude", "pool", ["claude", "codex"])
+
+    probe(stream=ORG_DENIED, rc=1)
+    assert choose() == "codex"
+    probe(stream="the service could not be reached", rc=1)
+    assert choose() == "codex"
+    probe(stream=claude_stream("ok"))
+    assert choose() == "claude"
+
 
 def test_the_quota_probe_gets_the_token(host):
     host.plan(stream=claude_stream("ok"))

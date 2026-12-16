@@ -35,7 +35,8 @@ def all_vendors(pool, extra=None):
 
 
 def vendor_blocked(state, vendor, now=None):
-    return vendor_policy.cooldown(state, vendor, int(time.time()) if now is None else now)
+    now = int(time.time()) if now is None else now
+    return vendor_policy.availability(state, session.resolve().config.quota, vendor, now).detail
 
 
 def state_path_cooldown(state, vendor):

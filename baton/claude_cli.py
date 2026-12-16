@@ -18,6 +18,8 @@ SUPPORTED_ROLES = frozenset({
 })
 QUOTA_SOURCE = "probe-run"
 QUOTA_WINDOWS = frozenset({"five_hour", "seven_day"})
+# Organization policy rejects the subscription even when the OAuth credential is valid.
+ACCESS_DENIED = r"\boauth_org_not_allowed\b|your organization has disabled claude subscription access"
 QUOTA_ERROR = r"usage limit|session limit|hit your .*limit|limit reached|out of (extra )?usage|rate_limit_error"
 IMAGES = True
 ROUTE_FIELDS = frozenset({"model", "effort", "subagent_model"})
