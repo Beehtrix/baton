@@ -377,10 +377,13 @@ class Tick:
         self.observe_verify_queue()   # after the filing above, which can itself fill the queue
         pr_mirror.reconcile(self.gh_json, self.gh_repo, self.log)   # display only; before any picker can end the pass
         if (self.force_pr and not self.comment_post_pending(self.force_pr)
-                and self.force_pr not in self.fix_push_episodes()
-                and not self.is_agent_branch(self.force_pr)):
-            print("python -m baton pr N takes an agent/issue-N PR; for the owner's own PR use python -m baton review N", file=sys.stderr)
-            return 2
+                and self.force_pr not in self.fix_push_episodes()):
+            supported = self.is_agent_branch(self.force_pr)
+            if supported is None:
+                return None
+            if not supported:
+                print("python -m baton pr N takes an agent/issue-N PR; for the owner's own PR use python -m baton review N", file=sys.stderr)
+                return 2
         self.tried, self.flight, self.fix_stopped = set(), None, set()
         for step in (self.stopped_fixes, self.owner_commands, self.pending_openings, self.p0_pass, self.pending_reviews, self.pick_review, self.pick_fix,
                      self.pick_upkeep, self.pick_issue):
@@ -713,9 +716,16 @@ class Tick:
             return False
         return related_issue == str(issue)
 
-    def is_agent_branch(self, pr):
+    def pr_branch(self, pr):
         out = self.gh("pr", "view", str(pr), "-R", self.gh_repo, "--json", "headRefName", "--jq", ".headRefName")
-        return bool(names.issue_of((out or "").strip()))
+        if out is None:
+            self.log(f"PR #{pr}: cannot read its branch; retrying later")
+            return None
+        return out.strip()
+
+    def is_agent_branch(self, pr):
+        branch = self.pr_branch(pr)
+        return None if branch is None else bool(names.issue_of(branch))
 
     def pending_openings(self):
         """A previous tick may have created a PR before it recorded the review state."""
@@ -858,24 +868,39 @@ class Tick:
         pushes = self.fix_push_episodes()
         if pr in pushes or pr in self.fix_stopped or ("held-review", pr) in self.tried:
             return None
-        if not pr:
+        if pr:
+            candidates = [pr]
+        else:
             listed = self.gh_json("pr", "list", "-R", self.gh_repo, "--state", "open", "--label", "agent-review",
                                   "--limit", "20", "--json", "number") or []
-            pr = str(min((p["number"] for p in listed if str(p["number"]) not in pushes
+            candidates = [str(n) for n in sorted(p["number"] for p in listed if str(p["number"]) not in pushes
                           and str(p["number"]) not in self.fix_stopped
                           and ("held-review", str(p["number"])) not in self.tried
                           and not self.comment_post_pending(str(p["number"]))
-                          and self.resumes("pr", p["number"])), default=""))
-        if not pr:
-            return None
-        return self.after_item(self.item(lambda: self.review_item(pr)))
+                          and self.resumes("pr", p["number"]))]
+        for pr in candidates:
+            if (stopped := self.stop_if_draining()) is not None:
+                return stopped
+            try:
+                d = pr_helpers.details(pr, self.owner)
+            except pr_helpers.Unreadable as exc:
+                self.log(f"PR #{pr}: review waits; {exc}")
+                continue
+            except ValueError:
+                d = {"branch": "", "route": "", "issue": ""}
+            if self.pr_issue_held(pr, d["issue"]):
+                continue
+            return self.after_item(self.item(lambda: self.review_item(pr, d)))
+        return None
 
-    def review_item(self, pr):
+    def pr_issue_held(self, pr, issue):
+        if issue and (hold := eligibility.owner_action_hold(self.gh_json, self.gh_repo, issue)):
+            self.log(f"PR #{pr}: waits; {hold}")
+            return True
+        return False
+
+    def review_item(self, pr, d):
         url = f"https://github.com/{self.gh_repo}/pull/{pr}"
-        try:
-            d = pr_helpers.details(pr, self.owner)
-        except ValueError:
-            d = {"branch": "", "route": "", "issue": "", "completion": ""}
         head_ref, ok, issue = d["branch"], d["route"], d["issue"]
         pr_helpers.gh("pr", "edit", pr, "-R", self.gh_repo, "--remove-label", "agent-review")
         if ok not in ("owner", "agent"):
@@ -952,8 +977,9 @@ class Tick:
         if self.force_pr in pushes or self.force_pr in self.fix_stopped or ("held-review", self.force_pr) in self.tried:
             return None
         if self.force_pr:
-            head_ref = (self.gh("pr", "view", self.force_pr, "-R", self.gh_repo, "--json", "headRefName",
-                                "--jq", ".headRefName") or "").strip()
+            head_ref = self.pr_branch(self.force_pr)
+            if head_ref is None or not names.issue_of(head_ref):
+                return None
             found = [(self.force_pr, head_ref)]
         else:
             listed = self.gh_json("pr", "list", "-R", self.gh_repo, "--state", "open", "--label", "agent-fix",
@@ -965,13 +991,15 @@ class Tick:
                              and str(p["number"]) not in pushes
                              and not self.comment_post_pending(str(p["number"]))
                              and (only is not None or self.resumes("pr", p["number"]))), key=lambda p: p["number"])
-            found = [(str(p["number"]), p["headRefName"]) for p in (listed if only is not None else listed[:1])]
+            found = [(str(p["number"]), p["headRefName"]) for p in listed]
         for pr, head_ref in found:
             if (stopped := self.stop_if_draining()) is not None:
                 return stopped
+            if self.pr_issue_held(pr, names.issue_of(head_ref)):
+                continue
             self.tried.add(("fix", pr))
             done = self.attempt(lambda pr=pr, head_ref=head_ref: self.fix_item(pr, head_ref))
-            if done is not None:
+            if done is not None or only is None:
                 return done
         return None
 
@@ -1046,10 +1074,10 @@ class Tick:
         return 0
 
     def fix_item(self, pr, head_ref):
-        self.active["reply_fix"] = self.active["pr"] = str(pr)
-        issue = names.issue_of(head_ref)
         if episodes := self.fix_push_episodes().get(pr):
             return self.resume_standalone_push(pr, episodes)
+        self.active["reply_fix"] = self.active["pr"] = str(pr)
+        issue = names.issue_of(head_ref)
         wt = str(names.worktree_for(self.wt_root, head_ref))
         url = f"https://github.com/{self.gh_repo}/pull/{pr}"
         if not os.path.isdir(wt) and git_retry.run(["git", "-C", self.repo_dir, "worktree", "add", "-q", "-B", head_ref, wt,
@@ -1157,9 +1185,32 @@ class Tick:
         # Legacy plain-text cache from an exit-75 deferral before #178.
         return raw, ""
 
+    def saved_fix_issue(self, pr, episode):
+        """Resolve the hold target without invoking the continuation's recovery handlers."""
+        for reason in (owner_handoff.FIX_PUSH, *owner_handoff.FIX_META_WRITES):
+            try:
+                saved = owner_handoff.load_retry(self.env, episode, reason, pr)
+            except owner_handoff.RetryUnreadable:
+                break   # The existing recovery path handles damaged records after the hold check.
+            if saved:
+                if issue := saved["continuation"]["issue"]:
+                    return issue
+                break
+        if episode != pr:
+            return episode
+        # An episode keyed by PR number can be the fallback for an unknown issue.
+        return pr_helpers.details(pr, self.owner)["issue"]
+
     def resume_standalone_push(self, pr, episodes):
-        self.active["reply_fix"] = self.active["pr"] = pr
         episode = min(episodes, key=int)
+        try:
+            hold_issue = self.saved_fix_issue(pr, episode)
+        except ValueError as exc:
+            self.log(f"PR #{pr}: saved fix waits; {exc}")
+            return 0
+        if self.pr_issue_held(pr, hold_issue):
+            return 0
+        self.active["reply_fix"] = self.active["pr"] = pr
         issue = episode if episode != pr else ""
         runner = fix.Runner(self.env.with_runtime(issue=issue, pr=pr), self.hooks(issue, pr), pr)
         waiting = runner.waiting_push(pr)

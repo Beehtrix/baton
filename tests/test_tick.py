@@ -447,6 +447,30 @@ def test_review_is_skipped_when_an_issue_or_pr_is_forced(ctx):
     assert not ctx.gh.calls
 
 
+def test_review_read_failure_then_hold_keeps_the_trigger(ctx, worktree):
+    ctx.gh.answers["pr list"] = [{"number": 4}]
+    ctx.gh.fails.add("pr view")
+    assert ctx.make().pick_review() is None
+    ctx.gh.fails.remove("pr view")
+    ctx.gh.answers["pr view"] = pr_json(branch=worktree.branch)
+    ctx.gh.answers["issue view"] = issue(297, labels=["owner-action"])
+    assert ctx.make().pick_review() is None
+    assert not ctx.loops and not ctx.gh.ran("pr", "edit")
+    assert "carries owner-action" in ctx.log()
+    ctx.gh.answers["issue view"] = issue(297)
+    assert ctx.make().pick_review() == 0
+    assert ctx.loops[0][0][0] == "4"
+
+
+@pytest.mark.parametrize("markers", [(5, 6), (5,)])
+def test_review_rejects_invalid_task_relation(ctx, worktree, markers):
+    body = "\n".join(f"<!-- baton-task issue={n} completion=complete -->" for n in markers)
+    ctx.gh.answers["pr view"] = pr_json(branch=worktree.branch, body=body)
+    assert ctx.make("review", "4").pick_review() == 0
+    assert not ctx.loops and "PR #4: not taken for review" in ctx.log()
+    assert ctx.gh.ran("pr", "edit", "4", "-R", "owner/app", "--remove-label", "agent-review")
+
+
 # --- agent-fix ------------------------------------------------------------------------------------------
 def fix_ctx(ctx, worktree, monkeypatch, feedback="please rename", fixer="codex"):
     ctx.gh.answers["pr list"] = [{"number": 20, "headRefName": "cursor/issue-297"}, {"number": 3, "headRefName": "feature/x"}]
@@ -525,16 +549,19 @@ def test_fix_restore_failure_retires_the_launch_and_hands_off_once(ctx, worktree
     assert ctx.gh.ran("pr", "comment") == [comment] and len(requests) == 1 + resume
 
 
-def test_a_waiting_fix_push_resumes_with_its_saved_fixer_before_any_read_or_notice(ctx, worktree, monkeypatch):
+def saved_fix_push(worktree):
+    return {"commit": "d" * 40, "branch": "cursor/issue-297", "ref": "HEAD", "remote": "e" * 40,
+            "upstream": False, "wt": str(worktree.wt), "issue": "297", "pr": "20", "next": "done",
+            "outcome": "", "handoff_reason": "", "description_rc": 0, "description_reason": "",
+            "who": "", "fixer": "claude", "clear_cursor": False, "feedback": "f" * 64,
+            "caller": "standalone", "ci_head": ""}
+
+
+def test_a_waiting_fix_push_resumes_with_its_saved_fixer_before_feedback_or_notice(ctx, worktree, monkeypatch):
     from baton import handoff
     fix_ctx(ctx, worktree, monkeypatch)
     t = ctx.make()
-    binding = {"commit": "d" * 40, "branch": "cursor/issue-297", "ref": "HEAD", "remote": "e" * 40,
-               "upstream": False, "wt": str(worktree.wt), "issue": "297", "pr": "20", "next": "done",
-               "outcome": "", "handoff_reason": "", "description_rc": 0, "description_reason": "",
-               "who": "", "fixer": "claude", "clear_cursor": False, "feedback": "f" * 64,
-               "caller": "standalone", "ci_head": ""}
-    assert handoff.prepare_retry(t.env, "297", "fix_push_failed", "20", binding)
+    assert handoff.prepare_retry(t.env, "297", handoff.FIX_PUSH, "20", saved_fix_push(worktree))
     Path(t.env.config.paths.state, "fix-push-waiting-20").write_text("1")
     Path(t.env.config.paths.state, "owner-fix-feedback-20").write_text("please rename")
     forbidden = lambda *a, **k: pytest.fail("read, notified or chose a vendor before the push was due")
@@ -544,6 +571,65 @@ def test_a_waiting_fix_push_resumes_with_its_saved_fixer_before_any_read_or_noti
     monkeypatch.setattr(tick.Tick, "notify", forbidden)
     assert t.pick_fix() == 0
     assert ctx.loops[0][0] == "fix" and ctx.loops[0][1][2] == "claude"
+
+
+@pytest.mark.parametrize("scenario", ["push", "metadata", "fallback"])
+def test_held_saved_fix_resumes_after_release(ctx, worktree, monkeypatch, scenario):
+    from baton import handoff, recovery
+
+    fix_ctx(ctx, worktree, monkeypatch)
+    t = ctx.make()
+    episode = "297" if scenario == "push" else "20"
+    issue_number = "20" if scenario == "metadata" else "297"
+    if scenario == "push":
+        reason, binding = handoff.FIX_PUSH, saved_fix_push(worktree)
+        ctx.path("fix-push-waiting-20").write_text(episode)
+    else:
+        reason = handoff.FIX_CHECKS
+        binding = {"pr": "20", "issue": episode if scenario == "metadata" else "",
+                   "starting": "original", "intended": "updated", "head": "a" * 40,
+                   "feedback": "", "description_rc": 0, "description_reason": "", "clear_cursor": False,
+                   "who": "", "fixer": "claude", "consume": False, "wt": str(worktree.wt)}
+    assert handoff.prepare_retry(t.env, episode, reason, "20", binding)
+    ctx.path("owner-fix-feedback-20").write_text("keep this feedback")
+    ctx.path("claude-fix-base-20").write_text("saved work")
+    ctx.path("slot-deferred-20").write_text("saved slot loan")
+    ctx.gh.answers["pr view"] = pr_json(branch=worktree.branch)
+    ctx.gh.answers["issue view"] = lambda args: issue(args[2], labels=["owner-action"] if args[2] == issue_number else [])
+    monkeypatch.setattr(recovery, "request", lambda *a, **k: pytest.fail("unexpected recovery dispatch"))
+    paths = {path: path.read_bytes() for path in t.state.iterdir() if path.is_file()}
+    assert t.pick_fix() is None
+    assert t.active.get("pr", "") == "" and not ctx.loops and not ctx.gh.ran("pr", "edit")
+    assert {path: path.read_bytes() for path in paths} == paths
+    ctx.gh.answers.pop("issue view")
+    assert ctx.make().pick_fix() == 0
+    assert ctx.loops[0][1][2:5] == ("claude", "owner (the repository owner)", "keep this feedback")
+    assert ctx.loops[1][0][0] == "20"
+
+
+@pytest.mark.parametrize("blocked", ["held", "issue-lookup-failed"])
+@pytest.mark.parametrize("next_saved", [False, True], ids=["labelled", "saved"])
+def test_fix_queue_skips_blocked_saved_continuation(ctx, worktree, monkeypatch, blocked, next_saved):
+    from baton import handoff
+
+    fix_ctx(ctx, worktree, monkeypatch)
+    t = ctx.make()
+    if blocked == "held":
+        episode, saved_issue = "298", "298"
+        ctx.gh.answers["issue view"] = lambda args: issue(args[2], labels=["owner-action"] if args[2] == "298" else [])
+    else:
+        episode, saved_issue = "19", ""
+        view = ctx.gh.answers["pr view"]
+        ctx.gh.answers["pr view"] = lambda args: None if args[2] == "19" else view(args)
+    first = dict(saved_fix_push(worktree), pr="19", issue=saved_issue, branch="cursor/issue-298")
+    assert handoff.prepare_retry(t.env, episode, handoff.FIX_PUSH, "19", first)
+    if next_saved:
+        assert handoff.prepare_retry(t.env, "297", handoff.FIX_PUSH, "20", saved_fix_push(worktree))
+
+    assert t.pick_fix() == 0
+    assert [args[0] for kind, args, *_ in ctx.loops if kind == "fix"] == ["20"]
+    assert not ctx.gh.ran("pr", "edit", "19")
+    assert handoff.load_retry(t.env, episode, handoff.FIX_PUSH, "19")["continuation"] == first
 
 
 def test_an_agent_fix_review_excludes_every_attempt_author(ctx, worktree, monkeypatch):
@@ -605,11 +691,92 @@ def test_a_deferred_fix_keeps_the_label(ctx, worktree, monkeypatch):
     assert not ctx.gh.ran("pr", "edit", "20", "-R", "owner/app", "--remove-label", "agent-fix")
 
 
-def test_a_forced_pr_must_be_an_agent_branch(ctx, capsys, monkeypatch):
+def test_a_forced_pr_must_be_an_agent_branch(ctx, capsys):
     ctx.gh.answers["pr view"] = "feature/x\n"
-    assert not ctx.make("pr", "3").is_agent_branch("3")
+    assert ctx.make("pr", "3").work() == 2
+    assert "for the owner's own PR use python -m baton review N" in capsys.readouterr().err
     ctx.gh.answers["pr view"] = "cursor/issue-3\n"
     assert ctx.make("pr", "3").is_agent_branch("3")
+
+
+@pytest.fixture(params=["review", "fix"])
+def pr_queue(ctx, worktree, monkeypatch, request):
+    kind = request.param
+    if kind == "fix":
+        fix_ctx(ctx, worktree, monkeypatch)
+    branches = {"20": worktree.branch}
+    ctx.gh.answers["pr list"] = lambda _: [dict(number=int(n), headRefName=b) for n, b in branches.items()]
+    ctx.gh.answers["pr view"] = lambda args: (branches[args[2]] if "--jq" in args
+                                             else pr_json(branches[args[2]]))
+
+    def pick(*argv):
+        return getattr(ctx.make(*argv), f"pick_{kind}")()
+
+    def consumed():
+        return [pr for _, _, pr, *rest in ctx.gh.ran("pr", "edit") if rest[-2:] == ["--remove-label", f"agent-{kind}"]]
+
+    return SimpleNamespace(pick=pick, command="pr" if kind == "fix" else "review",
+                           branches=branches, consumed=consumed)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("scenario,held", [
+    ("direct", True), ("nested", True), ("closed", False), ("closed-parent", False),
+    ("closed-below-hold", True), ("issue-unreadable", True), ("ancestor-unreadable", True),
+    ("parent-unreadable", True),
+])
+def test_pr_queue_checks_issue_ancestry(ctx, pr_queue, explicit, scenario, held):
+    parent = "repos/owner/app/issues/{}/parent"
+    for child, ancestor in [(297, 298), (298, 299)]:
+        ctx.gh.answers[f"api {parent.format(child)}"] = {
+            "number": ancestor, "repository_url": "https://api.github.com/repos/owner/app",
+        }
+    if scenario == "parent-unreadable":
+        ctx.gh.fails.add(f"api {parent.format(297)}")
+    labelled = {"direct": "297", "nested": "299", "closed": "297", "closed-parent": "298",
+                "closed-below-hold": "299"}.get(scenario)
+    closed = {"closed": "297", "closed-parent": "298", "closed-below-hold": "298"}.get(scenario)
+    unreadable = {"issue-unreadable": "297", "ancestor-unreadable": "298"}.get(scenario)
+    ctx.gh.answers["issue view"] = lambda args: None if args[2] == unreadable else {
+        "state": "CLOSED" if args[2] == closed else "OPEN",
+        "labels": [{"name": "owner-action"}] if args[2] == labelled or args[2] == closed else [],
+    }
+    assert pr_queue.pick(*((pr_queue.command, "20") if explicit else ())) == (None if held else 0)
+    assert pr_queue.consumed() == ([] if held else ["20"])
+    assert bool(ctx.loops) is not held
+
+
+def test_pr_queue_skips_held_first_candidate_until_release(ctx, pr_queue, worktree):
+    second = pr_queue.branches["21"] = "agent/issue-298"
+    sh(worktree.repo, "git", "push", "-q", "origin", f"origin/main:refs/heads/{second}")
+    sh(worktree.repo, "git", "branch", second, "origin/main")
+    ctx.gh.answers["issue view"] = lambda args: issue(args[2], labels=["owner-action"] if args[2] == "297" else [])
+    assert pr_queue.pick() == 0
+    assert pr_queue.consumed() == ["21"] and ctx.loops[-1][0][0] == "21"
+    ctx.gh.answers.pop("issue view")
+    assert pr_queue.pick() == 0
+    assert pr_queue.consumed() == ["21", "20"] and ctx.loops[-1][0][0] == "20"
+
+
+@pytest.mark.parametrize("preflight", [True, False])
+def test_explicit_fix_branch_read_failure_keeps_feedback(ctx, worktree, monkeypatch, capsys, preflight):
+    fix_ctx(ctx, worktree, monkeypatch)
+    saved = ctx.path("owner-fix-feedback-20")
+    saved.write_text("keep this feedback")
+    ctx.gh.fails.add("pr view")
+    t = ctx.make("pr", "20")
+    assert t.item(t.work if preflight else t.pick_fix) == 0
+    assert not capsys.readouterr().err and t.active["pr"] == ""
+    assert saved.read_text() == "keep this feedback" and not ctx.loops
+    assert not ctx.gh.ran("pr", "edit", "20")
+    ctx.gh.fails.remove("pr view")
+    ctx.gh.answers["issue view"] = issue(297, labels=["owner-action"])
+    assert ctx.make("pr", "20").work() is None
+    assert saved.read_text() == "keep this feedback" and not ctx.loops
+    assert not ctx.gh.ran("pr", "edit", "20") and "carries owner-action" in ctx.log()
+    ctx.gh.answers.pop("issue view")
+    assert ctx.make("pr", "20").work() == 0
+    assert ctx.loops[0][1][4] == "keep this feedback"
     ctx.gh.answers["pr view"] = "agent/issue-3\n"
     assert ctx.make("pr", "3").is_agent_branch("3")
 

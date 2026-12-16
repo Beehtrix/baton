@@ -562,9 +562,12 @@ def edit_body(pr, text, directory, prefix):
 def details(pr, owner):
     """Branch, review route, issue and completion of PR (empty when absent). A PR whose
     branch and body name no issue takes the first local issue GitHub says it closes."""
-    data = view(pr, "headRefName,author,isCrossRepository,state,isDraft,body,closingIssuesReferences")
-    if data is None:
-        raise ValueError(f"cannot read PR #{pr}")
+    try:
+        data = view(pr, "headRefName,author,isCrossRepository,state,isDraft,body,closingIssuesReferences")
+    except json.JSONDecodeError as exc:
+        raise Unreadable(f"cannot read PR #{pr}") from exc
+    if not isinstance(data, dict):
+        raise Unreadable(f"cannot read PR #{pr}")
     issue, completion = linked_task(data, session.resolve().repo.gh_repo)
     return {"branch": data.get("headRefName", ""), "route": pr_contract.route(data, owner),
             "issue": issue, "completion": completion}

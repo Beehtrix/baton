@@ -274,7 +274,6 @@ def barred(ctx, queue, monkeypatch, bar, prs=(), specs=(), priorities=None):
     ctx.gh.answers["issue list"] = issue_list
     for n in specs:
         queue.spec(n)
-    monkeypatch.setattr(tick.Tick, "review_item", lambda self, pr: queue.ran.append(f"owner review {pr}") or 80)
     t = ctx.make()
     t.env.runtime.serve_child = t.env.runtime.no_new_issue = True
     t.env.runtime.resume_rank = bar
@@ -282,7 +281,7 @@ def barred(ctx, queue, monkeypatch, bar, prs=(), specs=(), priorities=None):
 
 
 @pytest.mark.parametrize("kind, ran", [
-    ("review-pending", "review 12"), ("agent-review", "owner review 12"), ("agent-fix", "fix 12"),
+    ("review-pending", "review 12"), ("agent-review", "review 12"), ("agent-fix", "fix 12"),
     ("spec", "dev 6")])
 def test_a_barred_child_resumes_only_items_at_the_bar_or_better(ctx, queue, monkeypatch, kind, ran):
     labels = (kind,) if kind.startswith("agent-") else ()
@@ -292,6 +291,9 @@ def test_a_barred_child_resumes_only_items_at_the_bar_or_better(ctx, queue, monk
     if kind == "review-pending":
         queue.checkpoint(11, 5)
         queue.checkpoint(12, 6)
+    elif kind == "agent-review":
+        ctx.gh.answers["pr view"] = lambda args: pr_json(branch=f"agent/issue-{prs[int(args[2])][0]}")
+        monkeypatch.setattr(tick.Tick, "pr_worktree", lambda *args: "/wt")
     t.work()
     assert queue.ran == [ran]
     if kind == "review-pending":
