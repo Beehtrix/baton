@@ -41,6 +41,20 @@ def open_issue_response():
     return {"state": "OPEN", "labels": []}
 
 
+def write_decision(env, decision_id, executed="retry_step", *, ts=1000, repo="owner/app", task_kind="pr", item="7",
+                   **fields):
+    """One advisor decision in the runner-wide log, as advisor.advise writes it at a stop."""
+    from baton import advisor
+    advisor.append(env, {
+        "kind": "decision", "ts": ts, "point": "dev_verify_failed", "repo": repo, "task_kind": task_kind,
+        "item": item, "episode": item, "decision_id": decision_id, "actions": ["retry_step", "handoff"],
+        "advised": executed, "executed": executed, "rule": "handoff", "reason": f"why {decision_id}", **fields})
+
+
+# What advisor.advise writes for the observe-only intake profile: not a stop, so never a choice.
+INTAKE = {"point": "intake", "rule": "standard_tier", "mode": "observe", "task_kind": "issue"}
+
+
 def runner_log(logs):
     """The runner log's text as the code wrote it (#599), whatever day it named the file: every
     daily file merged by timestamp. "" when nothing was logged."""

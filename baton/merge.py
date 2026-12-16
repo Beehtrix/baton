@@ -435,14 +435,22 @@ class Merger:
     def record_queue(self, plan, left, body):
         """After the merge and before ctx goes: record what waits for the owner and send its shots."""
         pr = self.pr
-        if plan and (plan["checks"] or plan["findings"]):
+        queued = bool(plan and (plan["checks"] or plan["findings"]))
+        try:   # the advisor's choices on this task are recorded whatever else waits for the owner (ADR 0032)
+            decisions = needs_verify.choices(advisor.read_records(self.env), self.repo, pr=pr, issue=self.issue)
+        except Exception as exc:
+            decisions = []
+            notify.log(f"PR #{pr}: advisor decisions unreadable: {exc}")
+        if queued or decisions:
             try:
                 title = (pr_helpers.view(pr, "title") or {}).get("title") or ""
-                shots = [p.name for p in notify.shots(pr, str(self.env.dirs.ctx))]
+                shots = [p.name for p in notify.shots(pr, str(self.env.dirs.ctx))] if queued else []
                 needs_verify.record(self.state, pr, title=title, url=self.url, issue=self.issue,
-                                    queued=plan["checks"], design=plan["design"], shots=shots)
+                                    queued=plan["checks"] if queued else [], design=plan["design"] if queued else [],
+                                    shots=shots, advisor=decisions)
             except Exception as exc:
                 notify.log(f"PR #{pr}: needs-verify record failed: {exc}")
+        if queued:
             owed = [entry["check"] for entry in plan["checks"]] or [
                 f"{item['id']}: {item['text']}" for item in plan["findings"]]
             notify.send_shots(pr, note="needs verify", left=owed)

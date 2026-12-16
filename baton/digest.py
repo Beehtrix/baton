@@ -8,7 +8,7 @@ directory (digest-shots/pr-N/) before the places that delete them from ctx do so
 the claimed window are removed in the same locked step as the claim.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import json
 import os
@@ -19,7 +19,8 @@ import socket
 import time
 import urllib.parse
 
-from . import config as runner_config, eligibility, notify, pr as pr_helpers, pr_contract, session, statefile
+from . import (advisor, config as runner_config, eligibility, needs_verify, notify, pr as pr_helpers, pr_contract,
+               session, statefile)
 
 SLOT_FILE = "digest-slot"
 SPOOL = "digest-shots"
@@ -28,6 +29,8 @@ MESSAGE_MAX = 4000   # Telegram's limit is 4096 characters
 LIMIT = 500          # issues read per repository and kind
 PAGE = 100           # pulls per API page
 MAX_PAGES = 10
+REASON_MAX = 160     # characters of an advisor decision's reason in the digest
+ADVISOR_WINDOW = 30 * 86400   # the span of the decided and overturned counts
 
 
 @dataclass
@@ -131,6 +134,45 @@ def _age(seconds):
     return f"{days}d" if days else f"{int(seconds // 3600)}h"
 
 
+def _day_decisions(records, repo, start, end):
+    """The advisor's choice decisions on REPO whose ts is in [START, END)."""
+    return [r for r in records if needs_verify.is_choice(r) and r.get("repo") == repo.gh_repo
+            and isinstance(r.get("ts"), (int, float)) and start <= r["ts"] < end]
+
+
+def _owner_overturned(repo, issue):
+    """Whether the owner's latest advisor-overturned label event on ISSUE is `labeled` (the rule of
+    eligibility.owner_ready, on the owner's events only); None when the timeline cannot be read."""
+    pages = eligibility.default_gh_json("api", f"repos/{repo.gh_repo}/issues/{issue}/events?per_page=100",
+                                        "--paginate", "--slurp", quiet=True)
+    readable, latest = eligibility.latest_label_event(pages, needs_verify.OVERTURNED_LABEL, repo.owner)
+    return bool(latest and latest["event"] == "labeled") if readable else None
+
+
+def _overturn_line(scope, repo, now):
+    """The 30-day advisor counts per decision (ADR 0032, decision 5) from the needs-verify records filed in
+    the last 30 days; "" without any. An unreadable timeline gives `unknown`, never 0."""
+    decided = overturned = unreadable = 0
+    for target in sorted(Path(str(scope.dirs.state)).glob("needs-verify-pr-*.json")):
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        count, filed = len(data.get("advisor") or ()), data.get("filed_at")
+        if not count or not data.get("needs_verify_issue") or not isinstance(filed, (int, float)) or now - filed > ADVISOR_WINDOW:
+            continue
+        decided += count
+        state = _owner_overturned(repo, data["needs_verify_issue"])
+        if state is None:
+            unreadable += 1
+        elif state:
+            overturned += count
+    if not decided:
+        return ""
+    shown = f"unknown ({unreadable} issues unreadable)" if unreadable else str(overturned)
+    return f"advisor decisions, 30 days: decided {decided}, overturned{':' if unreadable else ''} {shown}"
+
+
 @dataclass
 class Section:
     repo: str
@@ -139,6 +181,8 @@ class Section:
     follow_ups: list
     open_count: int
     oldest: float | None
+    decisions: list = field(default_factory=list)   # the advisor's choice decisions of the window
+    overturn: str = ""
 
 
 def _read(env, repo, start, end, now):
@@ -204,6 +248,12 @@ def _blocks(sections, spooled):
         for title, issues in (("needs-verify opened", s.verify), ("follow-ups filed", s.follow_ups)):
             if issues:
                 blocks.append(title + ":\n" + "\n".join(f"#{i['number']} {i['title']} {i['url']}" for i in issues))
+        if s.decisions:
+            blocks.append(f"advisor decisions ({len(s.decisions)}):\n" + "\n".join(
+                f"{r.get('point')} {needs_verify.decision_record(r)['url']} {r['executed']}: "
+                + " ".join(str(r.get("reason") or "")[:REASON_MAX].split()) for r in s.decisions))
+        if s.overturn:
+            blocks.append(s.overturn)
         blocks.append(_open_line(s))
     return blocks
 
@@ -247,13 +297,15 @@ def run(env, now=None):
     before = stored_slot(env)
     start = window_start(env, now)
     sections, merged_numbers = [], {}
+    records = advisor.read_records(env)
     for repo in env.config.repos:
         scope = replace(env, repo=repo, dirs=runner_config.repo_dirs(env.config.paths, repo))
         merged, verify, follow_ups, open_count, oldest = _read(scope, repo, start, slot, now)
         for p in merged:   # a PR the owner merged never reached the merge-time spool
             _copy(scope, p["number"])
         merged_numbers[repo.gh_repo] = (scope, [p["number"] for p in merged])
-        sections.append(Section(repo.gh_repo, merged, verify, follow_ups, open_count, oldest))
+        sections.append(Section(repo.gh_repo, merged, verify, follow_ups, open_count, oldest,
+                                _day_decisions(records, repo, start, slot), _overturn_line(scope, repo, now)))
     spooled = {}
     with statefile.locked(env.config.paths.state):
         if stored_slot(env) != before:
@@ -269,7 +321,7 @@ def run(env, now=None):
                 omitted = int(note.read_text()) if note.is_file() else 0
                 spooled[(name, n)] = (files, omitted)
                 shutil.rmtree(folder, ignore_errors=True)
-    empty = not any(s.merged or s.verify or s.follow_ups for s in sections)
+    empty = not any(s.merged or s.verify or s.follow_ups or s.decisions for s in sections)
     host = socket.gethostname()
     if empty:
         if env.config.telegram.digest_when_empty != "line":

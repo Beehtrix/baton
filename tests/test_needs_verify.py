@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import INTAKE, write_decision
 from baton import merge, needs_verify
 from test_merge import CLEAN, FINDING, NEW, ONE, OLD, PR, SIGNUP, TWO, run, verdicts  # noqa: F401
 
@@ -193,3 +194,79 @@ def test_the_issue_is_still_created_after_the_ctx_shots_are_gone(replay):
     replay.replay()
     [issue] = replay.gh.created()
     assert SIGNUP in issue["body"] and "335" in issue["body"]
+
+
+# --- advisor decision records (ADR 0032 decision 5, #925) -------------------------------------------
+
+def decide(run, decision_id, executed="retry_step", task_kind="pr", item=str(PR), **fields):
+    """One advisor decision in the runner-wide log, as advisor.advise writes it."""
+    write_decision(run.merger().env, decision_id, executed, task_kind=task_kind, item=item, **fields)
+
+
+def edits(run):
+    return [c for c in run.gh.calls() if c[:2] == ["issue", "edit"] and "--add-label" in c]
+
+
+def test_a_merged_pr_with_an_advisor_choice_files_the_decision_with_the_advisor_decision_label(replay):
+    decide(replay, "d1")
+    decide(replay, "d2", task_kind="issue", item="297", stage="red")
+    decide(replay, "d3", executed="handoff")
+    decide(replay, "d4", task_kind="pr", item="999")   # another PR's decision
+    replay.go()
+    assert replay.merged()
+    replay.replay()
+    [issue] = replay.gh.created()
+    assert issue["labels"] == ["needs-verify", "advisor-decision"]
+    body = issue["body"]
+    assert "## Advisor decisions" in body and "why d1" in body and "why d2" in body
+    assert "why d3" not in body and "why d4" not in body
+    assert "https://github.com/owner/app/pull/335" in body and "https://github.com/owner/app/issues/297" in body
+    assert "retry_step, handoff" in body and "d1" in body and "dev_verify_failed (red)" in body
+    assert ["label", "create", "advisor-overturned", "-R", "owner/app"] in replay.gh.calls()
+    assert [r["decision_id"] for r in record(replay)["advisor"]] == ["d1", "d2"]
+
+
+def test_an_advisor_choice_is_listed_next_to_the_checks_left_for_the_owner(replay):
+    replay.gh.set(body=CLEAN.replace("none", TWO))
+    decide(replay, "d1", advised="skip_check")
+    replay.go(screenshot=review("1. verified", "2. owner — a real sign-up"))
+    replay.replay()
+    [issue] = replay.gh.created()
+    assert f"- {SIGNUP}" in issue["body"] and "## Advisor decisions" in issue["body"]
+    assert "retry_step (advised: skip_check)" in issue["body"]
+
+
+def test_an_observe_only_intake_profile_is_no_choice(replay):
+    decide(replay, "d1", executed="standard_tier", **{**INTAKE, "item": "297"})
+    replay.go()
+    replay.replay()
+    assert replay.merged() and replay.gh.created() == []
+    assert not Path(replay.env["STATE"], f"needs-verify-pr-{PR}.json").exists()
+
+
+def test_a_task_the_advisor_handed_off_writes_no_decision_record(replay):
+    decide(replay, "d1", executed="handoff")
+    replay.go()
+    replay.replay()
+    assert replay.merged() and replay.gh.created() == []
+    assert not Path(replay.env["STATE"], f"needs-verify-pr-{PR}.json").exists()
+
+
+def test_a_replay_finding_the_issue_adds_the_label_once_and_posts_nothing(replay):
+    replay.gh.set(open_issues=[{"number": 77, "title": "Verify #335: Library polish", "labels": ["needs-verify"]}])
+    decide(replay, "d1")
+    replay.go()
+    replay.replay()
+    replay.replay()
+    assert replay.gh.created() == [] and record(replay)["needs_verify_issue"] == 77
+    assert edits(replay) == [["issue", "edit", "77", "-R", "owner/app", "--add-label", "advisor-decision"]]
+    assert not [c for c in replay.gh.calls() if c[:2] == ["issue", "comment"]]
+
+
+def test_a_found_issue_that_has_the_label_is_left_alone(replay):
+    replay.gh.set(open_issues=[{"number": 77, "title": "Verify #335: Library polish",
+                                "labels": ["needs-verify", "advisor-decision"]}])
+    decide(replay, "d1")
+    replay.go()
+    replay.replay()
+    assert edits(replay) == [] and record(replay)["needs_verify_issue"] == 77

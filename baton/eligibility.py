@@ -84,31 +84,43 @@ def owner_ready(gh_json, repo, issue, owner, *, cache=None, updated_at=None, aft
         return cache[key]
     pages = gh_json("api", f"repos/{repo}/issues/{issue}/events?per_page=100", "--paginate", "--slurp")
     ready = False
-    if isinstance(pages, list) and all(isinstance(page, list) for page in pages):
-        latest = None
-        closed = 0
-        valid = True
-        for page in pages:
-            for event in page:
-                if not isinstance(event, dict):
-                    valid = False
-                    break
-                if event.get("event") not in ("labeled", "unlabeled") or (event.get("label") or {}).get("name") != "ready-for-agent":
-                    continue
-                if type(event.get("id")) is not int:
-                    valid = False
-                    break
-                if latest is None or event["id"] > latest["id"]:
-                    latest = event
-            if not valid:
-                break
-            closed = max(closed, (latest_closed(page) or {}).get("id", 0))
-        if valid:
-            ready = bool(latest and latest["event"] == "labeled" and (not after_close or latest["id"] > closed)
-                         and ((latest.get("actor") or {}).get("login") or "").casefold() == owner.casefold())
-            if cache is not None:
-                cache[key] = ready
+    readable, latest = latest_label_event(pages, "ready-for-agent")
+    if readable:
+        closed = max((latest_closed(page) or {}).get("id", 0) for page in pages) if pages else 0
+        ready = bool(latest and latest["event"] == "labeled" and (not after_close or latest["id"] > closed)
+                     and ((latest.get("actor") or {}).get("login") or "").casefold() == owner.casefold())
+        if cache is not None:
+            cache[key] = ready
     return ready
+
+
+def latest_label_event(pages, label, actor=None):
+    """(readable, event): the `labeled`/`unlabeled` event of LABEL with the highest id in the --slurp
+    PAGES of an issue timeline, from ACTOR's events only when given (else any actor's); event is None
+    without one. readable is False when PAGES is not a list of pages of event objects with int ids."""
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        return False, None
+    latest = None
+    for event in (event for page in pages for event in page):
+        if not isinstance(event, dict):
+            return False, None
+        if event.get("event") not in ("labeled", "unlabeled"):
+            continue
+        details = event.get("label")
+        if not isinstance(details, dict) or not isinstance(details.get("name"), str):
+            return False, None
+        if details["name"] != label:
+            continue
+        author = event.get("actor")
+        login = author.get("login", "") if isinstance(author, dict) else ""
+        if (type(event.get("id")) is not int or (author is not None and not isinstance(author, dict))
+                or not isinstance(login, str)):
+            return False, None
+        if actor is not None and login.casefold() != actor.casefold():
+            continue
+        if latest is None or event["id"] > latest["id"]:
+            latest = event
+    return True, latest
 
 
 def latest_closed(events):
