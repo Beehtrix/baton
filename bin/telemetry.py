@@ -1168,17 +1168,20 @@ def load_tokens(path):
               and isinstance(saved['retired'], list) and all(isinstance(i, str) for i in saved['retired'])
               and all(isinstance(v, dict) and all(token_value(n) for n in v.values())
                       for key in ('totals', 'live') for v in saved[key].values())
-              and all(token_value(v) for v in saved['mismatch'].values()))
+              and all(token_value(v) for v in saved['mismatch'].values())
+              and isinstance(saved.setdefault('reconciled', {}), dict)     # absent in files saved before #997
+              and all(token_value(v) for v in saved['reconciled'].values()))
     except (OSError, ValueError, KeyError):
         return None
     return saved if ok else None
 
 
 def emit_tokens(saved, declared, emit):
-    for agent in sorted(set(saved['totals']) | set(saved['mismatch']) | set(declared)):
+    for agent in sorted(set(saved['totals']) | set(saved['mismatch']) | set(saved['reconciled']) | set(declared)):
         for field in TOKEN_FIELDS:
             emit('tokens_total', saved['totals'].get(agent, {}).get(field[:-7], 0), label(agent=agent, type=field[:-7]))
         emit('tokens_reconcile_mismatch_total', saved['mismatch'].get(agent, 0), label(agent=agent))
+        emit('tokens_reconciled_total', saved['reconciled'].get(agent, 0), label(agent=agent))
 
 
 def live_sample(record, logs):
@@ -1210,7 +1213,7 @@ def token_metrics(records, logs, state, emit, now, declared=()):
     saved = load_tokens(path)
     if records is not None and logs is not None:
         if saved is None:
-            saved = dict(baseline=now, totals={}, mismatch={}, live={}, retired=[])   # a counter reset
+            saved = dict(baseline=now, totals={}, mismatch={}, reconciled={}, live={}, retired=[])   # a counter reset
         else:
             for run in records:
                 count_run(saved, run, logs)
@@ -1238,6 +1241,8 @@ def count_run(saved, record, logs):
     for field, value in usage.items():
         new = max(live.get(field, 0), value)
         totals[field[:-7]] = totals.get(field[:-7], 0) + new - live.get(field, 0)
+        if record['status'] != 'running':
+            saved['reconciled'][agent] = saved['reconciled'].get(agent, 0) + new - live.get(field, 0)
         live[field] = new
     if record['status'] == 'running':
         if usage:

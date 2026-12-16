@@ -311,6 +311,18 @@ whose final usage came out lower than what was already counted. State is in
 - a lower final value subtracts nothing; the run adds one mismatch instead;
 - a resumed Antigravity run counts only its own log, not the cumulative result.
 
+`baton_tokens_reconciled_total{agent}` is the part of `baton_tokens_total` that was
+added at reconciliation rather than live, summed over all token types (no `type`
+label). It is kept for every agent, so a vendor whose tokens mostly arrive this way
+has a broken or missing live parser: alert on its ratio to
+`sum by (agent) (baton_tokens_total)`. An older `tokens.json` without the key keeps
+its totals and starts this counter at 0. Two caveats for the alert:
+- an agent without a live hook is always 100% reconciled, so scope the alert to
+  live-capable agents;
+- a run first seen already finished (shorter than the collect interval, or `serve`
+  restarted mid-run) is wholly reconciled, so compare over a window of hours to
+  average out short runs.
+
 **What it covers:** "Running" includes waiting for tools or the network. CLI runs
 started outside the runner aren't counted.
 
