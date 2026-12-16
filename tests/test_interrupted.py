@@ -257,6 +257,17 @@ def test_the_denial_retry_of_a_recovering_request_carries_no_fallback(runner, mo
     assert fake.requests[1].fallback_models == ""
 
 
+@pytest.mark.parametrize("retry", ["fallback", "denial", "none"])
+def test_dispatch_requires_no_launch_evidence_from_every_attempt(runner, monkeypatch, retry):
+    no_launch = (common.Run(127, "RESULT: failed to start", ""), "timeout: failed to run command codex\n")
+    earlier = {"fallback": [busy_run()], "denial": [with_result(denial=["d"])], "none": []}
+    fake = install(monkeypatch, "codex", [*earlier[retry], no_launch],
+                   fallback="gpt-fallback", busy_rerun=True)
+    out = runner.run(vendor="codex", role="dev", recover_interrupt=True)
+    assert len(fake.requests) == len(earlier[retry]) + 1
+    assert out["no_cli_started"] is (retry == "none")
+
+
 def test_a_grok_concurrency_limit_run_defers_without_a_resume(runner, monkeypatch):
     fake = install(monkeypatch, "grok", [(common.Run(1, "RESULT: failed rc=1", "", no_result_line=True, no_verdict=True),
                                             "error: concurrency_limit reached\n")])

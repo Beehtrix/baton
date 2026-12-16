@@ -232,7 +232,7 @@ def dispatch(vendor, role, prompt, tag, cwd, settings="", output="", env=None, h
         print(outcome, file=sys.stderr)
         return {"rc": 1, "status": "", "outcome": outcome, "reply": None,
                 "model": "", "defer": "", "log": "", "interrupted": False, "denial_retried": False,
-                "discarded": False}
+                "discarded": False, "no_cli_started": True}
     # Excludes no other run: the shared mark covers the denial retry too (ADR 0013).
     with capacity.running(env.config.paths.state, vendor):
         out = _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks,
@@ -251,16 +251,16 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
     state, logs = str(env.config.paths.state), str(env.dirs.logs)
     cooldown_hours = int(env.config.scheduling.cooldown_hours or agents.COOLDOWN_HOURS)
 
-    def result(rc, status, outcome, reply=None, model="", defer="", log="", interrupted=False):
+    def result(rc, status, outcome, reply=None, model="", defer="", log="", interrupted=False, *, no_cli_started=False):
         return {"rc": rc, "status": status, "outcome": outcome, "reply": reply, "model": model, "defer": defer,
                 "log": log, "interrupted": interrupted, "denial_retried": False, "discarded": False,
-                "no_verdict": False}
+                "no_verdict": False, "no_cli_started": no_cli_started}
 
     if why := vendors.vendor_blocked(state, vendor):
-        return result(75, "deferred", "", defer=why)
+        return result(75, "deferred", "", defer=why, no_cli_started=True)
     if not continues_step:
         if reason := maintenance.admit(env.config.paths.state, None, acquire=False).reason:
-            return result(75, "deferred", "", defer=f"{MAINTENANCE_PREFIX}{reason}")
+            return result(75, "deferred", "", defer=f"{MAINTENANCE_PREFIX}{reason}", no_cli_started=True)
     settle.count_run(state, vendor)
     adapter = agents.ADAPTERS[vendor]
     # Read once, from the caller's hooks too when only they name the PR; configure sees the same tier.
@@ -275,7 +275,7 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
     if outcome := agents.preflight(vendor, vendor_settings):
         deadline = str(int(time.time()) + cooldown_hours * 3600)
         rc, outcome, defer = settle.settle(state, vendor, "auth", 1, "", tag, deadline, outcome, credential=True)
-        return result(rc, "auth", outcome, defer=defer)
+        return result(rc, "auth", outcome, defer=defer, no_cli_started=True)
     hooks = hooks or telemetry.from_env(env, issue=env.runtime.issue, pr=env.runtime.pr, round=env.runtime.round)
     shots_dir = env.runtime.shots_dir
     pr_body = env.runtime.pr_body_file
@@ -351,8 +351,14 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
                 return failed(readonly.before_failure(exc))
         earlier = []   # git control files a first attempt changed, restored before its fallback started
 
+        fell_back = False
+
         def between():
-            """After a read-only first attempt, before its fallback model starts: "" lets it start."""
+            """Record the earlier attempt and guard read-only runs before the fallback starts."""
+            nonlocal fell_back
+            fell_back = True
+            if baseline is None:
+                return ""
             earlier.extend(gitcontrol.restore(git_control) or [])
             if left := gitcontrol.matches(git_control):
                 return f"RESULT: failed git controls not restored: {', '.join(left)}"
@@ -360,7 +366,7 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
             return text if kind == "failure" else f"RESULT: failed {text}" if kind else ""
 
         try:
-            ran = agents.run(request, cooldown_hours, between=between if baseline else None)
+            ran = agents.run(request, cooldown_hours, between=between)
         except Exception as error:
             if tampered := gitcontrol.restore(git_control):
                 notify.log(f"{tag}: {vendor} changed git control files; restored: {', '.join(tampered)}")
@@ -423,7 +429,8 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
                                            ran.outcome, credential=True)
         # Account denials use the existing auth status on the telemetry wire.
         hooks.end(run, "auth" if ran.status == "auth_denied" else ran.status, str(run_log))
-        out = result(rc, ran.status, outcome, ran.reply, ran.model, defer, str(run_log), interrupted)
+        out = result(rc, ran.status, outcome, ran.reply, ran.model, defer, str(run_log), interrupted,
+                     no_cli_started=not fell_back and ran.launched is False)
         out["discarded"] = needs_restore and not started_in_operation
         out["no_verdict"] = ran.no_verdict
         if ran.resume:
@@ -460,6 +467,7 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
     second, second_ran, _, _ = one(denial_retry_note(quotes) + prompt, remaining, retry="denied")
     # Only a second CLI that started spent the step's second attempt.
     second["denial_retried"] = bool(second_ran and second_ran.launched)
+    second["no_cli_started"] = first["no_cli_started"] and second["no_cli_started"]
     return second
 
 
