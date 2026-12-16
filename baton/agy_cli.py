@@ -17,7 +17,8 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from .common import Run, child_env, events, git, has_result_line, outcome_line, read, resumable, run_cli
+from .common import (Run, child_env, events, git, has_result_line, log_objects, outcome_line, read, resumable,
+                     run_cli, usage_total)
 
 ID = "agy"
 DISPLAY_NAME = "Antigravity"
@@ -361,26 +362,13 @@ def usage_so_far(log, run):
     """This invocation's cumulative usage in baton's field names, summed over the usage-bearing
     `step_update` events of its log (per-step increments; `result.usage` is the whole conversation's
     and is not read). None when the log is missing or no step carries usage."""
-    total = {}
     try:
-        with open(log) as stream:
-            for line in stream:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                step = row.get("step_update") if isinstance(row, dict) and row.get("event") == "step_update" else None
-                raw = step.get("usage") if isinstance(step, dict) else None
-                if not isinstance(raw, dict):
-                    continue
-                raw = _snake_keys(raw)
-                for field, source in USAGE_FIELDS.items():
-                    value = raw.get(source)
-                    if type(value) is int and 0 <= value <= 10**12:
-                        total[field] = total.get(field, 0) + value
+        usage = (_snake_keys(raw) for row in log_objects(log)
+                 if row.get("event") == "step_update" and isinstance(step := row.get("step_update"), dict)
+                 and isinstance(raw := step.get("usage"), dict))
+        return usage_total(usage, USAGE_FIELDS)
     except OSError:
         return None
-    return {field: min(value, 10**12) for field, value in total.items()} or None
 
 
 def usage(result):

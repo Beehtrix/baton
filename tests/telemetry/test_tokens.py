@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_registry as registry
-from baton import agy_cli
+from baton import agy_cli, claude_cli, grok_cli
 
 t, OWNER = registry.t, registry.OWNER
 TYPES = ('input', 'cache_read', 'cache_write', 'output', 'reasoning')
@@ -354,6 +354,114 @@ class Adapter(unittest.TestCase):
             log = Path(directory) / 'log.jsonl'
             log.write_text(json.dumps(result_line(summed(STEPS))) + '\n')
             self.assertEqual(t.usage('agy', log, 'success')['reasoning_tokens'], 320)
+
+
+def assistant(message_id, usage, parent=None):
+    message = {'usage': usage, **({'id': message_id} if message_id is not None else {})}
+    return {'type': 'assistant', 'parent_tool_use_id': parent, 'message': message}
+
+
+def use(input_tokens, output_tokens, cache_read=0, cache_write=0):
+    return {'input_tokens': input_tokens, 'output_tokens': output_tokens,
+            'cache_read_input_tokens': cache_read, 'cache_creation_input_tokens': cache_write}
+
+
+# Redacted shape of a Claude stream: msg_a streams twice (the last line wins), one subagent message, an
+# id-less and a non-string-id event (skipped). The result's output is larger than the stream's.
+CLAUDE_ROWS = [assistant('msg_a', use(10, 5, 100, 20)), assistant('msg_b', use(3, 7, 200, 0)),
+               assistant('msg_a', use(10, 40, 100, 20)), assistant('msg_s', use(4, 11, 50, 5), parent='toolu_1'),
+               assistant(None, use(999, 999, 999, 999)), assistant(7, use(999, 999, 999, 999)),
+               {'type': 'user', 'message': {'usage': use(999, 999)}}]
+CLAUDE_STREAM = {'input': 17, 'cache_read': 350, 'cache_write': 25, 'output': 58, 'reasoning': 0}
+CLAUDE_RESULT = {'type': 'result', 'subtype': 'success', 'usage': use(17, 300, 350, 25)}
+GROK_ROWS = [{'type': 'assistant', 'usage': use(10, 5, 100, 20)}, {'type': 'tool'},
+             {'type': 'assistant', 'usage': use(3, 7, 200, 0)}]
+GROK_SUM = {'input': 13, 'cache_read': 300, 'cache_write': 20, 'output': 12, 'reasoning': 0}
+GROK_RESULT = {'type': 'result', 'subtype': 'success', 'usage': use(13, 12, 300, 20)}
+
+
+class VendorHooks(TokenCase):
+    def log(self, rows, raw=()):
+        path = self.log_path()
+        self.write(path, rows)
+        with open(path, 'a') as stream:
+            stream.write(''.join(line + '\n' for line in raw))
+        return str(path)
+
+    def test_grok_sums_assistant_usage_in_baton_names_and_equals_the_result(self):
+        got = grok_cli.usage_so_far(self.log(GROK_ROWS + [GROK_RESULT], ['not json', '[1]']), None)
+        self.assertEqual(got, {'input_tokens': 13, 'cache_read_tokens': 300, 'cache_write_tokens': 20,
+                               'output_tokens': 12})
+        self.assertEqual(got, {k: GROK_RESULT['usage'][grok_cli.USAGE_FIELDS[k]] for k in got})
+
+    def test_a_missing_or_usage_free_log_gives_none(self):
+        for hook, rows in ((grok_cli.usage_so_far, [{'type': 'assistant'}, GROK_RESULT]),
+                           (claude_cli.usage_so_far, [assistant('m', None), CLAUDE_RESULT])):
+            self.assertIsNone(hook(self.log(rows), None))
+            self.assertIsNone(hook(str(self.logs / 'absent.jsonl'), None))
+
+    def test_values_outside_the_range_are_ignored_and_sums_are_capped(self):
+        rows = [assistant('a', {'input_tokens': 10**12, 'output_tokens': True, 'cache_read_input_tokens': -1}),
+                assistant('b', {'input_tokens': 10**12, 'output_tokens': 10**13})]
+        self.assertEqual(claude_cli.usage_so_far(self.log(rows), None), {'input_tokens': 10**12})
+
+    def test_a_torn_utf8_line_keeps_usage_from_complete_grok_events(self):
+        log = self.log(GROK_ROWS)
+        with open(log, 'ab') as stream:
+            stream.write(b'{"text": "' + "中".encode()[:1])
+        self.assertEqual(grok_cli.usage_so_far(log, None)['output_tokens'], GROK_SUM['output'])
+
+    def test_claude_uses_the_last_message_even_when_it_has_no_usage(self):
+        rows = [assistant('a', use(5, 10)), assistant('b', use(7, 13)), assistant('a', None)]
+        self.assertEqual(claude_cli.usage_so_far(self.log(rows), None)['output_tokens'], 13)
+
+    def test_claude_counts_each_message_id_once_at_its_last_occurrence(self):
+        got = claude_cli.usage_so_far(self.log(CLAUDE_ROWS + [CLAUDE_RESULT], ['oops']), None)
+        self.assertEqual(got, {'input_tokens': 17, 'cache_read_tokens': 350, 'cache_write_tokens': 25,
+                               'output_tokens': 58})     # 40 + 7 + 11 against the result's 300
+        for field in ('input_tokens', 'cache_read_tokens', 'cache_write_tokens'):
+            self.assertEqual(CLAUDE_RESULT['usage'][claude_cli.USAGE_FIELDS[field]], got[field])
+
+
+class Finishing(TokenCase):
+    def finish(self, vendor, rows, final):
+        """Run VENDOR over ROWS while running, then end it with FINAL appended; returns its running totals."""
+        self.start()
+        log = self.log_path()
+        run_id = self.begin(vendor, log=log)
+        self.write(log, rows)
+        running = self.totals(self.collect(), vendor)
+        self.write(log, [final], 'a')
+        self.ledger.end(run_id, 'success', log)
+        return running
+
+    def test_claude_is_the_stream_sum_while_running_and_the_result_once_finished(self):
+        self.assertEqual(self.finish('claude', CLAUDE_ROWS, CLAUDE_RESULT), CLAUDE_STREAM)
+        for _ in range(2):
+            text = self.collect()
+            self.assertEqual(self.totals(text, 'claude'), dict(CLAUDE_STREAM, output=300))
+            self.assertEqual(self.mismatch(text, 'claude'), 0)
+
+    def test_claude_input_below_the_live_count_is_a_mismatch(self):
+        self.finish('claude', CLAUDE_ROWS, dict(CLAUDE_RESULT, usage=use(1, 300, 350, 25)))
+        text = self.collect()
+        self.assertEqual(self.totals(text, 'claude')['input'], 17)
+        self.assertEqual(self.mismatch(text, 'claude'), 1)
+
+    def test_claude_without_result_usage_falls_back_to_the_log_sum(self):
+        self.finish('claude', CLAUDE_ROWS, {'type': 'result', 'subtype': 'success'})
+        self.assertEqual(self.totals(self.collect(), 'claude'), CLAUDE_STREAM)
+
+    def test_grok_finishes_at_the_log_sum(self):
+        self.assertEqual(self.finish('grok', GROK_ROWS, GROK_RESULT), GROK_SUM)
+        text = self.collect()
+        self.assertEqual(self.totals(text, 'grok'), GROK_SUM)
+        self.assertEqual(self.mismatch(text, 'grok'), 0)
+
+    def test_antigravity_still_reconciles_against_the_log(self):
+        running = self.finish('agy', STEPS[:3], result_line(summed(STEPS)))
+        self.assertEqual(running, summed(STEPS[:3]))
+        self.assertEqual(self.totals(self.collect()), summed(STEPS[:3]))   # not the cumulative result
 
 
 if __name__ == '__main__':

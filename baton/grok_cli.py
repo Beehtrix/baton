@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .common import (TOOL_SPEC_TEXT, Run, analyst_output, child_env, events, final_message, git, has_result_line,
-                     init_log_model, last_result, outcome_line, read, resumable, run_cli)
+                     init_log_model, last_result, log_objects, outcome_line, read, resumable, run_cli, usage_total)
 
 ID = "grok"
 DISPLAY_NAME = "Grok"
@@ -249,6 +249,16 @@ def init_event(text):
     """The `system`/`init` event of a log, or {}."""
     return next((row for _, row in events(text) if isinstance(row, dict)
                  and (row.get("type"), row.get("subtype")) == ("system", "init")), {})
+
+
+def usage_so_far(log, run):
+    """This invocation's cumulative usage in baton's field names: the sum of `usage` over the log's
+    `assistant` events, which equals the result usage. None when the log is missing or no event has usage."""
+    try:
+        return usage_total((row["usage"] for row in log_objects(log)
+                            if row.get("type") == "assistant" and isinstance(row.get("usage"), dict)), USAGE_FIELDS)
+    except OSError:
+        return None
 
 
 def usage(result):

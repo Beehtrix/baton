@@ -332,6 +332,30 @@ def events(text):
             yield line, None
 
 
+def log_objects(log):
+    """Read JSON-object lines from a run log, skipping malformed or partially written lines."""
+    with open(log, "rb") as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
+def usage_total(raws, fields):
+    """Sum usage dicts (vendor keys) into baton's field names through FIELDS: int values within
+    0..10**12 only, each sum capped at 10**12. None when no usage dict was given."""
+    total = {}
+    for raw in raws:
+        for field, source in fields.items():
+            value = raw.get(source)
+            if type(value) is int and 0 <= value <= 10**12:
+                total[field] = total.get(field, 0) + value
+    return {field: min(value, 10**12) for field, value in total.items()} or None
+
+
 def resumable(session_id, model):
     """Use only explicit CLI ids and pinned models, never flags or a latest-session lookup."""
     if (isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", session_id)

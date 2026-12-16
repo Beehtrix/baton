@@ -7,7 +7,8 @@ import re
 
 from . import credentials, scratch
 from .common import (CANNOT_START, MODEL_CODE, TOOL_SPEC_TEXT, Run, analyst_result, analyst_rows, analyst_tool_use, child_env,
-                     events, has_result_line, init_log_model, last_result, outcome_line, read, resumable, run_cli)
+                     events, has_result_line, init_log_model, last_result, log_objects, outcome_line, read, resumable,
+                     run_cli, usage_total)
 
 ID = "claude"
 DISPLAY_NAME = "Claude"
@@ -60,6 +61,7 @@ USAGE_EVENT = "result"
 USAGE_FIELDS = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_read_input_tokens",
                 "cache_write_tokens": "cache_creation_input_tokens", "output_tokens": "output_tokens"}
 USAGE_CACHE_IN_INPUT = False
+USAGE_FINAL_FROM_RESULT = True   # result.usage covers this invocation only and is larger than the stream's output sum
 SPEC_STAGE = "spec-reply"
 SPEC_SAME_VENDOR = "alternating-phase"
 SPEC_TEMPLATE = "spec-prompt.md"
@@ -202,6 +204,30 @@ def main_model(text):
                 return ""
             models.add(model)
     return models.pop() if len(models) == 1 else ""
+
+
+def usage_so_far(log, run):
+    """This invocation's usage so far in baton's field names: `message.usage` of every `assistant` event,
+    subagents included, each `message.id` once at its last occurrence in the log. The stream's
+    `output_tokens` undercounts, so the live output is provisional (USAGE_FINAL_FROM_RESULT). None when
+    the log is missing or no event has usage."""
+    last = {}
+    try:
+        for row in log_objects(log):
+            message = row.get("message")
+            if row.get("type") != "assistant" or not isinstance(message, dict):
+                continue
+            message_id = message.get("id")
+            if not isinstance(message_id, str):
+                continue
+            raw = message.get("usage")
+            if isinstance(raw, dict):
+                last[message_id] = raw
+            else:
+                last.pop(message_id, None)
+    except OSError:
+        return None
+    return usage_total(last.values(), USAGE_FIELDS)
 
 
 def usage(result):
