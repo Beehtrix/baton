@@ -250,6 +250,8 @@ def persist_grant(env, result, *, role, failed_vendor, exclusions, budget, finge
         "state": "granted",
         "pinned": bool(pinned),
     }
+    if dev_worker_grant(record):
+        record["no_cli_started"] = True
     persist(env, record)
     return record
 
@@ -376,7 +378,11 @@ def resume(env, episode, item, match, binding, handoff, *, role=None, local=Fals
         return False
 
 
-def resolve(env, record, binding, *, local=False, **picker):
+def dev_worker_grant(record):
+    return record["role"] == "dev" and record["reason"] != "dev_verify_failed"
+
+
+def resolve(env, record, binding, *, local=False, dev_redo=False, **picker):
     from . import advisor
     if not advisor.enabled(env) or advisor.settings(env).mode != "live":
         raise RecoveryUnreadable("Live recovery is disabled.")
@@ -384,10 +390,21 @@ def resolve(env, record, binding, *, local=False, **picker):
         raise RecoveryUnreadable("Saved recovery inputs changed or could not be read.")
     if not record["decision_id"] or record["decision_id"] != decision_id(env, record["reason"], record["item"]):
         raise RecoveryUnreadable("Saved recovery grant could not be confirmed.")
+    vendor = record.get("selected_vendor") or record["failed_vendor"]
+    if dev_worker_grant(record):
+        if record["remaining_budget"].get("worker_done") is True:
+            return record, vendor
+        if dev_redo:   # the completed interruption discard authorizes the redo independently
+            if record["state"] != "dispatched":
+                record = {**record, "state": "dispatched", "no_cli_started": False}
+                persist(env, record)
+            return record, vendor
+        if record["state"] != "granted" or record.get("no_cli_started") is not True:
+            raise RecoveryUnreadable("A saved dev retry may already have launched and its outcome is unknown.")
     if record["state"] == "dispatched":
         raise RecoveryUnreadable("A saved retry was already dispatched and its outcome is unknown.")
     if record["state"] == "progressed":   # a completed step: continue, never pick or replay it
-        return record, record.get("selected_vendor") or record["failed_vendor"]
+        return record, vendor
     vendor = record["failed_vendor"] if local else select_vendor(env, record, **picker)
     if not local and not fingerprint_matches(record, binding()):
         raise RecoveryUnreadable("Saved recovery inputs changed during selection.")
@@ -432,6 +449,27 @@ def update_budget(env, episode, item, **fields):
         persist(env, record)
 
 
+def checkpoint_dev_worker(env, issue, binding, *, no_cli_started=False, redo=False, completion=None, vendor=""):
+    """Settle a dev worker using launch evidence or a completed discard/worker checkpoint."""
+    record = _readable(env, issue, issue)
+    if not record or not dev_worker_grant(record) or record["state"] != "dispatched":
+        return
+    current = binding()
+    saved = record["fingerprint"]
+    if not current or any(current.get(key) != saved.get(key) for key in FOREIGN):
+        return
+    if completion is not None:
+        record["remaining_budget"].update(worker_done=True, **completion)
+        record.update(state="progressed", fingerprint=current, selected_vendor=vendor)
+    elif redo:
+        record["fingerprint"] = current
+    elif no_cli_started is True and fingerprint_matches(record, current):
+        record.update(state="granted", no_cli_started=True)
+    else:
+        return
+    persist(env, record)
+
+
 @contextlib.contextmanager
 def dispatching(env, episode, item, binding, *, role=None):
     """Consume the grant before the step runs; settle it when a short block interrupts the step.
@@ -444,7 +482,10 @@ def dispatching(env, episode, item, binding, *, role=None):
         yield
         return
     if record["state"] == "granted":   # dispatched: an enclosing step already consumed it
-        persist(env, {**record, "state": "dispatched"})
+        record["state"] = "dispatched"
+        if dev_worker_grant(record):
+            record["no_cli_started"] = False
+        persist(env, record)
     try:
         yield
     except Deferred:
@@ -456,6 +497,8 @@ def settle(env, episode, item, binding):
     """A short block interrupted the dispatched step: give the grant back or checkpoint its progress."""
     fresh = _readable(env, episode, item)
     if fresh and fresh["state"] in ("dispatched", "progressed"):
+        if dev_worker_grant(fresh) and fresh["state"] == "dispatched":
+            return   # only the explicit worker checkpoint can settle this dispatch
         current = binding() or {}
         saved = fresh["fingerprint"]
         changed = {key for key in {*current, *saved} if current.get(key) != saved.get(key)}

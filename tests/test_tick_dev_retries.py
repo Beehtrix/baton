@@ -8,12 +8,13 @@ import subprocess
 
 import pytest
 
-from baton import agents, dev, fix, spec, tick
+from baton import agents, dev, fix, names, recovery, restart, spec, tick
 from baton.common import Deferred
 from conftest import fake_agent_run, sh
+from test_fresh_start import closed_pr
 from test_tick import (  # noqa: F401  (fixtures)
     DONE, REAL_VERIFY, _reasons, _watch_handoffs, advised_dev, assert_dev_base, body_of, ctx, devrun, env, fix_ctx,
-    implements, issue, move_main, pr_state,
+    implements, issue, move_main, pr_state, rest_pr, set_branch_history,
 )
 
 
@@ -185,7 +186,8 @@ def test_dev_keeps_the_contribution_of_a_run_that_committed_and_deferred(devrun,
     assert owners == {"codex", "claude"}   # the retained commit has its own row
 
 
-def test_dev_deferral_after_a_granted_retry_committed_continues(advised_dev, monkeypatch):
+@pytest.mark.parametrize("commit", [True, False])
+def test_dev_deferral_after_a_granted_worker_finished_continues(advised_dev, monkeypatch, commit):
     advised_dev.action = "retry_step"
     seen = _watch_handoffs(monkeypatch)
 
@@ -194,30 +196,36 @@ def test_dev_deferral_after_a_granted_retry_committed_continues(advised_dev, mon
         return {**DONE, "outcome": "RESULT: failed after committing"}
 
     def retry(cwd, output):
-        _commit(cwd, "second.txt")
+        if commit:
+            _commit(cwd, "second.txt")
         return implements(commit=False)(cwd, output)
 
     advised_dev.script = [failed, retry]
     calls = []
 
     def verify(self, *args, **kwargs):
-        calls.append(args)
+        calls.append((args, advised_dev.body.read_text()))
         if len(calls) == 1:
             raise Deferred("codex", "short block")
         return 0, "", 0
 
     monkeypatch.setattr(fix.Runner, "verify", verify)
     assert advised_dev.go()[1] == 75
+    advised_dev.body.unlink()
+    move_main(advised_dev)
+    monkeypatch.setattr(tick.Tick, "pick_vendor", lambda *a, **kw: pytest.fail("picked a dev worker"))
     assert advised_dev.go()[1] == 80 and advised_dev.gh.ran("pr", "create")
     assert len(advised_dev.runs) == 2 and len(advised_dev.advice_calls) == 1   # the worker did not run again
+    assert calls[0] == calls[1]
+    assert_dev_base(advised_dev, calls[0][0][1], "tick")
     assert _reasons(seen) == []
 
 
 def test_dev_worker_retry_survives_main_advancing_during_the_block(advised_dev, monkeypatch):
-    from baton import names
     advised_dev.action = "retry_step"
     seen = _watch_handoffs(monkeypatch)
-    advised_dev.script = [lambda cwd, output: {**DONE, "outcome": "RESULT: failed boom"}, _defers, implements()]
+    advised_dev.script = [lambda cwd, output: {**DONE, "outcome": "RESULT: failed boom"},
+                         lambda cwd, out: {**_defers(cwd, out), "no_cli_started": True}, implements()]
     assert advised_dev.go()[1] == 75
     _, wt = names.for_issue(Path(advised_dev.env["WT_ROOT"]), "300")
     tree = sh(wt, "git", "rev-parse", "origin/main^{tree}")
@@ -226,6 +234,54 @@ def test_dev_worker_retry_survives_main_advancing_during_the_block(advised_dev, 
     sh(wt, "git", "update-ref", "refs/remotes/origin/main", tip)
     assert advised_dev.go()[1] == 80 and advised_dev.gh.ran("pr", "create")
     assert _reasons(seen) == [] and len(advised_dev.runs) == 3
+
+
+@pytest.mark.parametrize("condition", ["launched", "uncertain", "legacy", "closed", "missing"])
+def test_a_saved_dev_grant_hands_off_without_setup_or_replay(advised_dev, monkeypatch, condition):
+    advised_dev.action = "retry_step"
+    seen = _watch_handoffs(monkeypatch)
+
+    def failed(cwd, output):
+        _commit(cwd, "first.txt")
+        return {**DONE, "outcome": "RESULT: failed after committing"}
+
+    def deferred(cwd, output):
+        result = _defers(cwd, output)
+        if condition != "uncertain":
+            result["no_cli_started"] = condition != "launched"
+        return result
+
+    if condition == "closed":
+        closed_head = closed_pr(advised_dev)
+        set_branch_history(advised_dev, "agent/issue-300", [[rest_pr(146, "agent/issue-300", state="open", sha=closed_head)]])
+    advised_dev.script = [failed, deferred]
+    assert advised_dev.go()[1] == 75
+    _, wt = names.for_issue(Path(advised_dev.env["WT_ROOT"]), "300")
+    head = sh(wt, "git", "rev-parse", "HEAD")
+    if condition == "legacy":
+        env = advised_dev.make().env
+        record = recovery.load(env, "300", "300")
+        record.pop("no_cli_started", None)
+        recovery.persist(env, record)
+    elif condition == "closed":
+        set_branch_history(advised_dev, "agent/issue-300", [[rest_pr(146, "agent/issue-300", sha=closed_head)]])
+    elif condition == "missing":
+        sh(advised_dev.repo, "git", "worktree", "remove", str(wt))
+
+    def unexpected(*args):
+        pytest.fail("ordinary worktree setup ran before recovery validation")
+
+    monkeypatch.setattr(restart, "fresh_start", unexpected)
+    monkeypatch.setattr(dev, "setup_worktree", unexpected)
+    assert advised_dev.go()[1] == 80
+    assert _reasons(seen) == ["dev_run_failed"]
+    assert len(advised_dev.runs) == 2 and advised_dev.advice_calls[-1][1] == ("handoff",)
+    expected = {"closed": "closed PR", "missing": "missing", "legacy": "outcome is unknown"}
+    assert expected.get(condition, "outcome is unknown") in seen["notices"][-1][1]
+    assert wt.is_dir() is (condition != "missing")
+    if wt.is_dir():
+        assert (wt / "first.txt").read_text() == "first.txt\n"
+        assert sh(wt, "git", "rev-parse", "HEAD") == head
 
 
 def test_dev_blocked_after_a_granted_retry_hands_off_once(advised_dev, monkeypatch):

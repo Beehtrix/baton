@@ -263,7 +263,7 @@ def test_an_interrupted_granted_retry_is_redone_by_the_alternate_while_its_vendo
         return "claude" if kwargs.get("ineligible") else "codex"
 
     def choose(env, role, current, mode, candidates, **kwargs):   # the grant's own vendor selection
-        if tick_no[0] == 2:
+        if tick_no[0] >= 2:
             raise Deferred("codex", "codex quota is spent")
         return "codex"
 
@@ -271,15 +271,28 @@ def test_an_interrupted_granted_retry_is_redone_by_the_alternate_while_its_vendo
     monkeypatch.setattr(recovery.pick, "choose", choose)
     redo.script = [lambda cwd, out: {**DONE, "outcome": "RESULT: failed boom", "reply": "x"},
                    interrupted_run(redo.logs / "retry-dev.jsonl")]
-    redo.go()
+    assert redo.go()[1] == 75
     assert [r["vendor"] for r in redo.runs] == ["codex", "codex"] and len(advised_dev.advice_calls) == 1
-    assert recovery.load(advised_dev.make().env, "300", "300")["state"] == "granted"   # settled, not dispatched
+    assert recovery.load(advised_dev.make().env, "300", "300")["state"] == "dispatched"
     assert Path(redo.env["STATE"], "dev-interrupted-300.json").is_file()
     tick_no[0] = 2
+    def edits_and_defers(cwd, output):
+        Path(cwd, "redo-edit.txt").write_text("alternate edit\n")
+        return {**DONE, "rc": 75, "defer": "quota", "no_cli_started": False}
+
+    redo.script = [edits_and_defers]
+    assert redo.go()[1] == 75
+    wt = Path(redo.runs[-1]["cwd"])
+    assert not (wt / "redo-edit.txt").exists() and not sh(wt, "git", "status", "--porcelain")
+    journal = dev.Interruptions(Path(redo.env["STATE"], "dev-interrupted-300.json"))
+    assert "alternate edit" in Path(journal.runs[-1]["patch"]).read_text()
+    assert recovery.load(advised_dev.make().env, "300", "300")["state"] == "dispatched"
+    tick_no[0] = 3
     redo.script = [implements()]
     t, rc = redo.go()
-    assert rc == 80 and [r["vendor"] for r in redo.runs] == ["codex", "codex", "claude"]
-    assert redo.runs[2]["options"]["recovery"] == "redo" and picks[-1] == ("codex",)
+    assert rc == 80 and [r["vendor"] for r in redo.runs] == ["codex", "codex", "claude", "claude"]
+    assert all(r["options"]["recovery"] == "redo" for r in redo.runs[2:])
+    assert picks[-2:] == [("codex",), ("codex",)]
     assert redo.gh.ran("pr", "create") and len(advised_dev.advice_calls) == 1
 
 

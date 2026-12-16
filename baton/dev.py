@@ -514,7 +514,7 @@ def run_dev_worker(tick, issue, dev_vendor, wt, branch, body, base, plan, payloa
             discard_run(tick, issue, wt, record, "deferred", dev_vendor, out.get("model") or "unknown", out.get("log", ""))
         else:
             close_launch(issue, wt, record)
-        raise Deferred(dev_vendor, out["defer"])
+        return "", "", out
     if data := (None if redo else out.get("resume")):
         resume = Resume(**data)
         try:
@@ -885,11 +885,37 @@ def run(tick, issue):
             last = interruptions.runs[-1]["vendor"]
             text = f"{stale}\n{interruptions.describe_launches() if interruptions.launches() else unfinished or interruptions.describe()}"
             return end_interrupted(tick, issue, interruptions, f"#{issue}: {last} stopped", f"{text} {url}")
-    # Work built on a PR the owner closed is saved and set aside before anything else runs (#303).
-    started = restart.fresh_start(tick, issue, scanned) if scanned else restart.fresh_start(tick, issue)
-    if started is None:
-        return 1
-    branch, wt = started
+
+    def recovery_stop(text):
+        return stop(tick, issue, recovery_reason, f"#{issue} needs you", text)
+
+    recovery_reason = "dev_run_failed"
+
+    try:
+        saved = recovery.load(env, issue, issue)
+    except recovery.RecoveryUnreadable as error:
+        return recovery_stop(str(error))
+    saved = saved if saved and saved["role"] == "dev" and saved["reason"].startswith("dev_") else None
+    verification = bool(saved and saved["reason"] == "dev_verify_failed")
+    if verification:
+        recovery_reason = "dev_verify_failed"
+    continuing = bool(saved or interruptions.runs)
+    if continuing:
+        try:
+            if not wt.is_dir() or restart.holder(tick.repo_dir, branch) != wt.resolve():
+                return recovery_stop("Saved dev worktree is missing or no longer holds its branch.")
+            if reset := (scanned or restart.scan(tick, issue))[3]:
+                _, pr = next(iter(reset.values()))
+                return recovery_stop(f"Saved dev worktree was built on a closed PR (#{pr}).")
+        except restart.Failed as exc:
+            tick.log(f"#{issue}: saved worktree check stopped, nothing changed: {exc}; retrying next tick")
+            return 1
+    else:
+        # Work built on a PR the owner closed is saved and set aside before a fresh start (#303).
+        started = restart.fresh_start(tick, issue)
+        if started is None:
+            return 1
+        branch, wt = started
     runner = spec.Spec(env, hooks, issue)
     payload = tick.recovered_issues.pop(str(issue), None)
     if payload is None:
@@ -929,31 +955,46 @@ def run(tick, issue):
     if accepted(plan):
         intake.run(env, issue, payload, "accept")
     env = tiers.carry(intake.reconcile(env, issue), "dev", issue)   # the accept profile wins over pickup
-    resume_note, ok = setup_worktree(tick, wt, branch, issue)
-    if not ok:
-        return 1
-    base = git(wt, "rev-parse", "origin/main")
-    evidence = base_note.evidence(wt, fetch)
     picker = dict(mode="contrib", candidates=tick.all_vendors(), issue=issue)
     binding = lambda: live_issue_binding(tick, env, wt, issue, branch)
-    # After an interrupted run the next vendor is a redo: the interrupted one stays out (#435).
-    # The saved interruption was read before any grant, so a grant's vendor never decides the redo.
-    pending = recovery.resume(
-        env, issue, issue, lambda reason: reason.startswith("dev_") and reason != "dev_verify_failed",
-        binding, lambda text: stop(tick, issue, "dev_run_failed", f"#{issue} needs you", text), role="dev",
-        local=bool(interruptions.vendors()), **picker)   # a pending redo picks below, without the grant's vendor
-    if pending is None:
-        pending = recovery.resume(
-            env, issue, issue, lambda reason: reason == "dev_verify_failed", binding,
-            lambda text: stop(tick, issue, "dev_verify_failed", f"#{issue} needs you", text), role="dev", local=True)
-    if pending is False:
-        return 80
-    attempts = load_attempts(tick, issue)
-    if pending and pending[0]["remaining_budget"].get("base_sha"):
-        base = pending[0]["remaining_budget"]["base_sha"]   # a verification retry checks the same base
     tried = interruptions.vendors()
-    dev_vendor = tick.pick_vendor("dev", "contrib", tick.all_vendors(), issue=issue, env=env,
-                                  **({"ineligible": tried} if tried else {})) if tried or not pending else pending[1]
+    budget = saved["remaining_budget"] if saved else {}
+    worker_done = budget.get("worker_done") is True
+    pending = None
+    resume_note = RESUME_NOTE
+    if saved:
+        try:
+            pending = recovery.resolve(env, saved, binding, local=verification,
+                                       dev_redo=bool(tried), **picker)
+        except (recovery.RecoveryUnreadable, recovery.Exhausted) as error:
+            return recovery_stop(str(error))
+    elif not continuing:
+        resume_note, ok = setup_worktree(tick, wt, branch, issue)
+        if not ok:
+            return 1
+    base = git(wt, "rev-parse", "origin/main")
+    evidence = base_note.evidence(wt, fetch)
+    attempts = load_attempts(tick, issue)
+    if worker_done:
+        evidence = budget.get("base_note")
+        base = budget.get("base_sha") or (evidence.get("sha") if isinstance(evidence, dict) else None)
+        try:
+            if (not isinstance(evidence, dict) or evidence.get("sha") != base
+                    or evidence.get("fetch") not in ("tick", "fetched", "failed")
+                    or not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40,64}", base)
+                    or git(wt, "rev-parse", "--verify", f"{base}^{{commit}}") != base
+                    or not isinstance(budget.get("body"), str)):
+                raise ValueError("Saved worker completion is invalid.")
+            complete_pr_body(check_section.canonicalize(budget["body"]), issue)
+        except ValueError as error:
+            return recovery_stop(str(error))
+    elif verification and budget.get("base_sha"):
+        base = budget["base_sha"]
+    if pending and (worker_done or not tried):
+        dev_vendor = pending[1]
+    else:
+        dev_vendor = tick.pick_vendor("dev", "contrib", tick.all_vendors(), issue=issue, env=env,
+                                      **({"ineligible": tried} if tried else {}))
 
     def ask(reason, title, detail, *, budget=None, local=False, before_labels=None):
         return recovery.request(
@@ -985,12 +1026,8 @@ def run(tick, issue):
         if not tick.has_alternate("dev", tick.all_vendors(), tried, env=env):
             raise Handoff(f"{interrupted} was interrupted and no other vendor is eligible for a redo.\n"
                           f"{interruptions.describe()}")
-        try:
-            dev_vendor = tick.pick_vendor("dev", "contrib", tick.all_vendors(), issue=issue, env=env,
-                                          ineligible=tried)
-        except Deferred:   # the retry's grant was consumed by the run that just ended: settle it
-            recovery.settle(env, issue, issue, binding)
-            raise
+        recovery.checkpoint_dev_worker(env, issue, binding, redo=True)
+        dev_vendor = tick.pick_vendor("dev", "contrib", tick.all_vendors(), issue=issue, env=env, ineligible=tried)
         tick.log(f"#{issue}: redoing the interrupted {interrupted} run with {dev_vendor}")
         return implement()
 
@@ -1016,6 +1053,9 @@ def run(tick, issue):
             note_attempt(dev_vendor, "unknown", start)
             raise
         note_attempt(dev_vendor, out.get("model") or "unknown", start)
+        if out["rc"] == 75:
+            recovery.checkpoint_dev_worker(env, issue, binding, redo=redo, no_cli_started=out.get("no_cli_started"))
+            raise Deferred(dev_vendor, out["defer"])
         if out.get("interrupted"):
             return after_interruption(out, redo)
         interruptions.clear()   # the step ended with a result line: the recovery is over
@@ -1027,13 +1067,13 @@ def run(tick, issue):
         except ValueError as error:
             return "dev_task_invalid", str(error)
         # The worker step is complete: a later deferral continues with verification, not the worker.
-        recovery.update_budget(env, issue, issue, worker_done=True, body=Path(body).read_text(), base_note=evidence)
+        recovery.checkpoint_dev_worker(
+            env, issue, binding, completion={"body": Path(body).read_text(), "base_sha": base,
+                                             "base_note": evidence}, vendor=dev_vendor)
         return "", ""
 
     pr_helpers.gh("issue", "edit", issue, "-R", repo, "--add-label", "agent-wip")
     tick.notify(f"#{issue} started ({dev_vendor})", url)
-    verification = pending and pending[0]["reason"] == "dev_verify_failed"
-    worker_done = bool(pending and pending[0]["remaining_budget"].get("worker_done"))
     if not verification and not worker_done:
         while True:
             try:
@@ -1052,7 +1092,6 @@ def run(tick, issue):
                 return 80
             _, dev_vendor = pending
     else:
-        budget = pending[0]["remaining_budget"]
         Path(body).write_text(budget["body"])
         evidence = budget.get("base_note")   # the finished worker's, never this tick's fetch
 
