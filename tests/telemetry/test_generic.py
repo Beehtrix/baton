@@ -46,6 +46,14 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual((self.variables[name]['type'], self.variables[name]['query']), ('datasource', kind))
         self.assertEqual(self.variables['host']['type'], 'query')
 
+    def test_every_panel_id_is_unique(self):
+        seen = {}
+        for panel in panels(self.dashboard['panels']):
+            panel_id = panel['id']
+            title = panel['title']
+            self.assertNotIn(panel_id, seen, f"{title!r} shares panel ID {panel_id} with {seen.get(panel_id)!r}")
+            seen[panel_id] = title
+
     def test_every_panel_and_query_uses_a_data_source_variable(self):
         fixed = []
         for panel in panels(self.dashboard['panels']):

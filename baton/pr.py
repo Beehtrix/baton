@@ -128,6 +128,30 @@ def _app_tokens(app):
     return _tokens[key]
 
 
+def installation_tokens(app, repositories, seconds):
+    """[(installation id, token or None)] for the installations behind REPOSITORIES under APP, each
+    one minted once for its first repository; None where the mint failed. Every lookup and mint gets
+    SECONDS. A repository whose lookup fails is left out. With `installation_id` configured, every
+    repository belongs to it and the mint does its own lookup."""
+    tokens = _app_tokens(app)
+    first = {}   # installation id -> the repository to mint for
+    for repository in repositories:
+        if app.installation_id is not None:
+            first.setdefault(app.installation_id, repository)
+            continue
+        try:
+            first.setdefault(tokens.installation(repository, time.monotonic() + seconds), repository)
+        except github_app.GitHubAppError:
+            continue
+    found = []
+    for installation, repository in first.items():
+        try:
+            found.append((installation, tokens.token(repository, time.monotonic() + seconds)))
+        except github_app.GitHubAppError:
+            found.append((installation, None))
+    return found
+
+
 def _empty_config_dir():
     """A runner-owned directory with no `gh` login in it, for GH_CONFIG_DIR."""
     if not _empty_config:

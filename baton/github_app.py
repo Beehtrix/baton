@@ -131,6 +131,15 @@ class AppTokens:
         suffix = f" (HTTP {status})" if status else ""
         return GitHubAppError(f"GitHub App token for {repo}: {reason}{suffix}; key file {self.key_file}", status)
 
+    def _target(self, repo):
+        """(owner, name) of REPO once it is OWNER/NAME and the key file is usable."""
+        owner, _, name = repo.partition("/")
+        if not owner or not name or "/" in name:
+            raise self._error(repo, "expected OWNER/NAME")
+        if problem := _file_problem(self.key_file):
+            raise self._error(repo, f"key file {problem}")
+        return owner, name
+
     def _left(self, repo, deadline):
         left = deadline - time.monotonic()
         if left <= 0:
@@ -138,22 +147,12 @@ class AppTokens:
         return left
 
     def _mint(self, repo, deadline):
-        owner, _, name = repo.partition("/")
-        if not owner or not name or "/" in name:
-            raise self._error(repo, "expected OWNER/NAME")
-        if problem := _file_problem(self.key_file):
-            raise self._error(repo, f"key file {problem}")
+        owner, name = self._target(repo)
         jwt = self._jwt(repo, deadline)
         headers = {"Authorization": f"Bearer {jwt}"}
         installation = self._installations.get(repo)
         if installation is None:
-            status, found = self._call(repo, "GET", f"/repos/{quote(owner)}/{quote(name)}/installation", headers,
-                                       None, deadline)
-            installation = found.get("id")
-            if type(installation) is not int:
-                raise self._error(repo, "installation lookup returned no id", status)
-            if self.installation_id is not None and installation != self.installation_id:
-                raise self._error(repo, "the repository's installation is not the configured installation_id", status)
+            installation, status = self._lookup(repo, owner, name, headers, deadline)
         status, minted = self._call(repo, "POST", f"/app/installations/{installation}/access_tokens", headers,
                             {"repositories": [name]}, deadline)
         token, expires = minted.get("token"), minted.get("expires_at")
@@ -168,6 +167,32 @@ class AppTokens:
         self._installations[repo] = installation
         self._tokens[repo] = (token, expires_at)
         return token
+
+    def installation(self, repo, deadline):
+        """The installation id of REPO (an OWNER/NAME), looked up under the App JWT before DEADLINE and
+        remembered, so the following `token()` call skips its own lookup."""
+        owner, name = self._target(repo)
+        if (found := self._installations.get(repo)) is not None:
+            return found
+        headers = {"Authorization": f"Bearer {self._jwt(repo, deadline)}"}
+        try:
+            installation, _ = self._lookup(repo, owner, name, headers, deadline)
+        except GitHubAppError:
+            raise
+        except Exception as error:   # the contract: no raw exception escapes the public interface
+            raise self._error(repo, f"unexpected {type(error).__name__}") from None
+        self._installations[repo] = installation
+        return installation
+
+    def _lookup(self, repo, owner, name, headers, deadline):
+        status, found = self._call(repo, "GET", f"/repos/{quote(owner)}/{quote(name)}/installation", headers,
+                                   None, deadline)
+        installation = found.get("id")
+        if type(installation) is not int:
+            raise self._error(repo, "installation lookup returned no id", status)
+        if self.installation_id is not None and installation != self.installation_id:
+            raise self._error(repo, "the repository's installation is not the configured installation_id", status)
+        return installation, status
 
     def _jwt(self, repo, deadline):
         try:

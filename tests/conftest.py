@@ -957,3 +957,20 @@ def push_outage(monkeypatch, module, until=1_060):
 
     monkeypatch.setattr(module, "push", flaky)
     return clock, pushes
+
+
+@pytest.fixture(autouse=True)
+def no_rate_limit_probe(request, monkeypatch):
+    """Telemetry tests stay offline: the rate-limit probe never reaches the network. A test that
+    wants an answer patches `subprocess.run` itself, over this."""
+    if "telemetry" not in Path(str(request.node.path)).parts:
+        return
+    import subprocess
+    real = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if list(cmd)[-2:] == ["api", "rate_limit"]:
+            raise OSError("rate-limit probe is stubbed out in tests")
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)

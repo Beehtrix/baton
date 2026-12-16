@@ -215,7 +215,11 @@ the supervisor are off or paused:
   `_active_since_seconds`);
 - `serve.json` (`baton_serve_heartbeat_seconds` and
   `baton_serve_running_children`, NaN when the file is absent or unreadable);
-- the repository locks (`baton_lock_held` is 1 when any is held).
+- the repository locks (`baton_lock_held` is 1 when any is held);
+- GitHub's `rate_limit` for `core` and `graphql`, once per GitHub App installation
+  the config serves (`installation="none"` without an App):
+  `baton_github_ratelimit_limit`, `_remaining` and `_reset_seconds`. A failed probe
+  gives NaN for that installation and leaves `baton_state_collect_success` as it is.
 
 The future no-tick alert takes its baseline from the `active_since` gauge of
 whichever unit is active, the timer or the supervisor.
