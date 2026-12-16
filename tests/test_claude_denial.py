@@ -2,28 +2,35 @@
 gets the shared #315 denial retry. Driven through dispatch.dispatch with a fake `claude` CLI that
 replays stream-json and records its prompts."""
 import json
+from pathlib import Path
 import sys
 
 import pytest
 
-from baton import claude_cli, dispatch
-from baton.common import last_result
+from baton import claude_cli, dispatch, restart
+from baton.common import RestoreFailed, last_result
 from test_agents import lines
+from test_discard import git
 from test_dispatch import runner  # noqa: F401  (fixture)
 
 FAKE_CLAUDE = f"""#!{sys.executable}
-import json, os, pathlib, sys
+import json, os, pathlib, subprocess, sys
 fake = pathlib.Path(os.environ["FAKE_DIR"])
 args = sys.argv[1:]
 if args == ["login", "status"]:
     sys.exit(0)
 (fake / "calls").open("a").write("claude\\n")
+(fake / "args.json").write_text(json.dumps(args))
 (fake / "prompts.jsonl").open("a").write(json.dumps(args[args.index("-p") + 1]) + "\\n")
 plans = json.loads((fake / "plans.json").read_text())
 plan = plans.pop(0)
 (fake / "plans.json").write_text(json.dumps(plans))
+if plan.get("branch"):
+    subprocess.run(["git", "switch", "-qc", plan["branch"]], check=True)
 for name in plan.get("write", []):
     pathlib.Path(name).write_text("from the first run\\n")
+if plan.get("stage"):
+    subprocess.run(["git", "add", "--", *plan["stage"]], check=True)
 sys.stdout.write(plan["stream"])
 sys.exit(plan.get("rc", 0))
 """
@@ -159,6 +166,119 @@ def test_a_run_of_a_spent_step_gets_no_retry(runner, fake):
     fake.plans(dict(stream=stream(BLOCKED, [FORM])))
     out = run(runner, attempt_spent=True)
     assert len(fake.prompts()) == 1 and out["denial_retried"] is False
+
+
+@pytest.fixture
+def continuation(runner, fake, monkeypatch):
+    wt = runner.worktree
+    (wt / ".gitattributes").write_text("edit text eol=lf\n")
+    (wt / ".gitignore").write_text("ignored.env\n")
+    (wt / "edit").write_text("committed\n")
+    git(wt, "add", ".")
+    git(wt, "commit", "-m", "entry commit")
+    (wt / "edit").write_text("staged\n")
+    git(wt, "add", "edit")
+    (wt / "edit").write_bytes(b"unstaged\r\n")
+    (wt / "edit").chmod(0o751)
+    (wt / "new\nfile").write_bytes(b"untracked\x00")
+    (wt / "nested").mkdir(mode=0o750)
+    for name in ("ignored.env", "nested/provisioned"):
+        (wt / name).write_text("provisioned-value")
+    restart.remember_provisioned(wt, ["ignored.env", "nested/provisioned"])
+    fake.plans(dict(stream=stream(BLOCKED, [FORM]), write=["edit", "stray", "nested/stray"],
+                    branch="worker", stage=["nested/provisioned"]))
+    monkeypatch.setenv("FALLBACK_MODELS_CLAUDE", "sonnet")
+    return wt
+
+
+def test_spent_continuation_discards_only_its_own_edits(runner, fake, continuation, monkeypatch):
+    wt = continuation
+    head, branch = git(wt, "rev-parse", "HEAD"), git(wt, "symbolic-ref", "HEAD")
+    index = (wt / ".git/index").read_bytes()
+    capture = restart.capture_worktree
+
+    def check_snapshot(*args):
+        saved = capture(*args)
+        assert "provisioned-value" not in repr(saved.files)
+        assert not {"ignored.env", "nested/provisioned"} & saved.files.keys()
+        return saved
+
+    monkeypatch.setattr(restart, "capture_worktree", check_snapshot)
+    out = run(runner, attempt_spent=True, preserve_worktree=True)
+    assert out["discarded"] and not out["denial_retried"]
+    assert len(fake.prompts()) == 1
+    assert "--fallback-model" not in json.loads((runner.root / "fake/args.json").read_text())
+    assert git(wt, "rev-parse", "HEAD") == head
+    assert git(wt, "symbolic-ref", "HEAD") == branch
+    assert (wt / ".git/index").read_bytes() == index
+    assert git(wt, "show", ":edit") == "staged"
+    assert (wt / "edit").read_bytes() == b"unstaged\r\n"
+    assert (wt / "edit").stat().st_mode & 0o777 == 0o751
+    assert (wt / "new\nfile").read_bytes() == b"untracked\x00"
+    assert sorted(p.name for p in wt.iterdir()) == [
+        ".git", ".gitattributes", ".gitignore", "edit", "ignored.env", "nested", "new\nfile"]
+    assert [p.name for p in (wt / "nested").iterdir()] == ["provisioned"]
+    assert (wt / "nested").stat().st_mode & 0o777 == 0o750
+    for name in ("ignored.env", "nested/provisioned"):
+        assert (wt / name).read_text() == "provisioned-value"
+    assert "provisioned-value" not in "\n".join(runner.runner_log())
+    assert "provisioned-value" not in Path(out["log"]).read_text()
+
+
+@pytest.mark.parametrize("checkpoint", ["capture_worktree", "restore_worktree", "verify_worktree"])
+def test_continuation_checkpoint_failure_is_terminal(runner, fake, continuation, monkeypatch, checkpoint):
+    original = getattr(restart, checkpoint)
+
+    def fail(*args):
+        if checkpoint == "verify_worktree" and not fake.prompts():
+            return original(*args)
+        raise restart.Failed("injected checkpoint failure")
+
+    monkeypatch.setattr(restart, checkpoint, fail)
+    if checkpoint == "capture_worktree":
+        out = run(runner, preserve_worktree=True)
+        assert out["status"] == "failure" and "injected checkpoint failure" in out["outcome"]
+        assert fake.prompts() == []
+    else:
+        with pytest.raises(RestoreFailed, match="injected checkpoint failure"):
+            run(runner, preserve_worktree=True)
+        assert len(fake.prompts()) == 1
+
+
+def test_continuation_restores_path_type_and_cleans_using_entry_ignore_rules(runner, fake, continuation):
+    wt = continuation
+    directory = wt / "dir"
+    directory.mkdir()
+    (directory / "tracked").touch()
+    (wt / ".gitignore").write_text("ignored.env\nworker.tmp\n")
+    git(wt, "add", "dir", ".gitignore")
+    git(wt, "commit", "-m", "track directory and ignore scratch")
+    git(wt, "rm", "-r", "dir")
+    directory.symlink_to("edit")
+    (wt / ".gitignore").write_text("ignored.env\n")
+    fake.plans(dict(stream=stream(BLOCKED, [FORM]), write=["worker.tmp"]))
+    out = run(runner, attempt_spent=True, preserve_worktree=True)
+    assert out["discarded"]
+    assert directory.readlink() == Path("edit")
+    assert not (wt / "worker.tmp").exists()
+
+
+@pytest.mark.parametrize("state", ["operation", "submodule", "tracked provisioned", "hardlink"])
+def test_unsupported_continuation_never_launches(runner, fake, continuation, state):
+    wt = continuation
+    if state == "operation":
+        (wt / ".git/MERGE_HEAD").write_text(git(wt, "rev-parse", "HEAD") + "\n")
+    elif state == "submodule":
+        git(wt, "update-index", "--add", "--cacheinfo", f"160000,{git(wt, 'rev-parse', 'HEAD')},sub")
+        (wt / "sub").mkdir()
+        (wt / "sub/dirty").touch()
+    elif state == "tracked provisioned":
+        git(wt, "add", "nested/provisioned")
+    else:
+        (wt / "hardlink").hardlink_to(wt / "edit")
+    out = run(runner, preserve_worktree=True)
+    assert out["status"] == "failure" and "capture" in out["outcome"]
+    assert fake.prompts() == []
 
 
 def test_the_adapter_names_the_form_denials_and_discards_a_writable_run():

@@ -7,12 +7,17 @@ again from origin/main. Saved work lives under the local-only refs
 `refs/baton/backup/issue-N/<sha>`; nothing here deletes a branch. At push time the replacement
 may replace exactly the closed head on origin, through a lease (`common.push`).
 """
+from dataclasses import dataclass, field
+import hashlib
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import tempfile
 
 from . import names, statefile
-from .common import child_env, fetch_pull_head, git
+from .common import GitProbeFailed, child_env, fetch_pull_head, git, git_operations, restore_run
 
 SHA = re.compile(r"[0-9a-f]{40}")
 # The author of backup commits: the runner host may have no git identity configured.
@@ -103,9 +108,10 @@ def provisioned_names(wt, run=_git):
         raise Failed(f"cannot read provisioned paths of {wt}: {exc}") from exc
 
 
-def provisioned_excludes(wt, run=_git, *, require_untracked=False):
+def provisioned_excludes(wt, run=_git, *, require_untracked=False, names=None):
     """Literal pathspecs for the env files Baton copied into this worktree."""
-    names = provisioned_names(wt, run)
+    if names is None:
+        names = provisioned_names(wt, run)
     if not names:
         return ()
     if require_untracked:
@@ -120,6 +126,233 @@ def remember_provisioned(wt, names):
 
 def pathspecs(exclude):
     return ("--", ".", *exclude) if exclude else ()
+
+
+@dataclass(frozen=True)
+class WorktreeCheckpoint:
+    ref: str
+    head: str
+    index: bytes = field(repr=False)
+    files: dict = field(repr=False)
+    provisioned: dict = field(repr=False)
+
+
+def _checkpoint_git(wt, *args):
+    result = subprocess.run(["git", "-C", str(wt), *args], capture_output=True,
+                            env=child_env(GIT_OPTIONAL_LOCKS="0"))
+    if result.returncode:
+        raise Failed(f"git {args[0]} failed during worktree checkpoint")
+    return result.stdout
+
+
+def _records(wt, *args):
+    return [os.fsdecode(entry) for entry in _checkpoint_git(wt, *args, "-z").split(b"\0") if entry]
+
+
+def _relative(name):
+    if any(part in ("", ".", "..", ".git") for part in name.split("/")):
+        raise Failed("unsupported path in worktree checkpoint")
+    return Path(name)
+
+
+def _checkpoint_index(wt):
+    path = Path(os.fsdecode(_checkpoint_git(wt, "rev-parse", "--path-format=absolute",
+                                          "--git-path", "index").removesuffix(b"\n")))
+    if Path(f"{path}.lock").exists() or not stat.S_ISREG(path.lstat().st_mode):
+        raise Failed("unsupported index file")
+    return path
+
+
+def _head_paths(wt, head):
+    paths = {}
+    for row in _records(wt, "ls-tree", "-r", head):
+        info, name = row.split("\t", 1)
+        paths[name] = info.split(" ", 1)[0]
+    return paths
+
+
+def _read_entry(path):
+    info = path.lstat()
+    mode = info.st_mode
+    if stat.S_ISDIR(mode):
+        if (path / ".git").exists():
+            raise Failed("nested repository in worktree checkpoint")
+        return mode, b""
+    if stat.S_ISLNK(mode):
+        return mode, os.readlink(os.fsencode(path))
+    if not stat.S_ISREG(mode) or info.st_nlink != 1:
+        raise Failed("unsupported file type or hardlink in worktree checkpoint")
+    return mode, path.read_bytes()
+
+
+def _untracked(wt, *options):
+    return _records(wt, "ls-files", "--others", "--exclude-standard", *options)
+
+
+def _worktree_entries(wt, head_paths, provisioned):
+    indexed = set()
+    for row in _records(wt, "ls-files", "--stage"):
+        info, name = row.split("\t", 1)
+        mode, _, stage = info.split()
+        if stage != "0" or mode not in ("100644", "100755", "120000"):
+            raise Failed("unsupported index entry (unmerged, sparse or submodule)")
+        indexed.add(name)
+    if "160000" in head_paths.values():
+        raise Failed("submodules are unsupported in a worktree checkpoint")
+    paths = indexed | head_paths.keys() | set(_untracked(wt)) | set(_untracked(wt, "--directory"))
+    entries = {}
+    # Visit parents first and never follow a symlink when an indexed descendant is missing.
+    for name in sorted(paths | provisioned.keys()):
+        rel = _relative(name.removesuffix("/"))
+        for path in (*reversed(rel.parents[:-1]), rel):
+            key = path.as_posix()
+            if key in provisioned:
+                break
+            try:
+                if key not in entries:
+                    entries[key] = _read_entry(wt / path)
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            if not stat.S_ISDIR(entries[key][0]):
+                break
+    return entries
+
+
+def _provisioned_entry(wt, name):
+    path = _relative(name)
+    for parent in reversed(path.parents[:-1]):
+        if not stat.S_ISDIR((wt / parent).lstat().st_mode):
+            raise Failed("unsupported provisioned path parent")
+    mode, data = _read_entry(wt / path)
+    if not stat.S_ISREG(mode):
+        raise Failed("unsupported provisioned file")
+    return mode, hashlib.sha256(data).digest()
+
+
+def verify_worktree(wt, saved):
+    """Compare the actual index and on-disk entries without refreshing the index."""
+    wt = Path(wt)
+    try:
+        if (git(wt, "rev-parse", "--symbolic-full-name", "HEAD") != saved.ref
+                or git(wt, "rev-parse", "HEAD") != saved.head or git_operations(wt)):
+            raise Failed("checkpoint branch, HEAD or operation differs")
+        if _checkpoint_index(wt).read_bytes() != saved.index:
+            raise Failed("checkpoint index differs")
+        if _worktree_entries(wt, _head_paths(wt, saved.head), saved.provisioned) != saved.files:
+            raise Failed("checkpoint worktree paths, bytes or modes differ")
+        if any(_provisioned_entry(wt, name) != entry for name, entry in saved.provisioned.items()):
+            raise Failed("provisioned file differs from entry")
+    except (OSError, GitProbeFailed) as exc:
+        raise Failed("cannot verify worktree checkpoint") from exc
+
+
+def capture_worktree(wt, ref, head):
+    """Keep raw index and file bytes in memory. Never save provisioned contents."""
+    wt = Path(wt)
+    try:
+        if git_operations(wt):
+            raise Failed("a Git operation is in progress")
+        if _checkpoint_git(wt, "rev-parse", "--shared-index-path").strip():
+            raise Failed("split index is unsupported")
+        names = provisioned_names(wt)
+        for name in names:
+            _relative(name)
+        provisioned_excludes(wt, require_untracked=True, names=names)
+        head_paths = _head_paths(wt, head)
+        provisioned = {}
+        for name in names:
+            if any(name == path or name.startswith(path + "/") or path.startswith(name + "/")
+                   for path in head_paths):
+                raise Failed("a provisioned file overlaps a path in HEAD")
+            provisioned[name] = _provisioned_entry(wt, name)
+        index = _checkpoint_index(wt).read_bytes()
+        saved = WorktreeCheckpoint(ref, head, index, _worktree_entries(wt, head_paths, provisioned), provisioned)
+        verify_worktree(wt, saved)
+        return saved
+    except (OSError, UnicodeError, GitProbeFailed) as exc:
+        raise Failed("cannot capture worktree checkpoint") from exc
+
+
+def _restore_entries(wt, saved):
+    # Remove the checkout's entry-absent leaves before creating directories or writing bytes.
+    old_directories = set()
+    for name in _head_paths(wt, saved.head):
+        if name not in saved.files or stat.S_ISDIR(saved.files[name][0]):
+            (wt / name).unlink(missing_ok=True)
+            old_directories.update(_relative(name).parents[:-1])
+    for path in sorted(old_directories, key=lambda path: -len(path.parts)):
+        entry = saved.files.get(path.as_posix())
+        if entry is not None and not stat.S_ISDIR(entry[0]):
+            (wt / path).rmdir()
+    directories = {}
+    for name, (mode, data) in saved.files.items():
+        path = wt / name
+        if stat.S_ISDIR(mode):
+            path.mkdir(exist_ok=True)
+            directories[path] = mode
+        else:
+            path.unlink(missing_ok=True)
+            if stat.S_ISLNK(mode):
+                path.symlink_to(os.fsdecode(data))
+            else:
+                path.write_bytes(data)
+                path.chmod(stat.S_IMODE(mode))
+    return directories
+
+
+def _clean_extra(wt, saved):
+    # Entry ignore rules can expose paths hidden by HEAD's rules during the first clean.
+    # Name the extras individually so a clean cannot take a provisioned sibling with them.
+    keep = saved.files.keys() | saved.provisioned.keys()
+    paths = set(_untracked(wt)) | set(_untracked(wt, "--directory"))
+    extras = sorted(f":(top,literal){name}" for name in paths if name.removesuffix("/") not in keep)
+    if extras:
+        _checkpoint_git(wt, "clean", "-qfd", "--", *extras)
+
+
+def restore_worktree(wt, saved):
+    """Hold provisioned files by rename during Git's destructive steps, then replay raw entries."""
+    wt = Path(wt)
+    held = {}
+    holding = None
+    try:
+        if any(_provisioned_entry(wt, name) != entry for name, entry in saved.provisioned.items()):
+            raise Failed("provisioned file changed before restore")
+        index = _checkpoint_index(wt)
+        if saved.provisioned:
+            holding = Path(tempfile.mkdtemp(prefix="baton-provisioned-", dir=index.parent))
+        try:
+            for number, name in enumerate(saved.provisioned):
+                destination = holding / str(number)
+                (wt / name).rename(destination)
+                held[name] = destination
+            if check := restore_run(wt, saved.ref, saved.head, clean=False):
+                raise Failed(check)
+            _checkpoint_git(wt, "clean", "-qfd")
+            directories = _restore_entries(wt, saved)
+        finally:
+            for name, source in held.items():
+                target = wt / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source.rename(target)
+            if holding is not None:
+                holding.rmdir()
+        for path, mode in reversed(directories.items()):
+            path.chmod(stat.S_IMODE(mode))
+        # Use Git's lock name so another writer cannot publish an index during replacement.
+        lock = Path(f"{index}.lock")
+        file = lock.open("xb")
+        try:
+            with file:
+                file.write(saved.index)
+            lock.replace(index)
+        except OSError:
+            lock.unlink(missing_ok=True)
+            raise
+        _clean_extra(wt, saved)
+    except OSError as exc:
+        note = f"; provisioned files held at {holding}" if holding is not None and holding.exists() else ""
+        raise Failed(f"cannot restore worktree checkpoint{note}") from exc
 
 
 class Snapshot:

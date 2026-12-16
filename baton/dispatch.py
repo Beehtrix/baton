@@ -24,7 +24,7 @@ import sys
 import time
 
 from . import agents, capacity, claude_cli, gitcontrol, hooks as telemetry, maintenance, notify, readonly, settle, tiers, vendors
-from . import common
+from . import common, restart
 from .common import MAINTENANCE_PREFIX, GitProbeFailed, Request, RestoreFailed, git_operations, restore_run
 
 
@@ -219,11 +219,13 @@ def _run_log_path(logs, tag, suffix, retry=""):
 
 @session.scoped
 def dispatch(vendor, role, prompt, tag, cwd, settings="", output="", env=None, hooks=None,
-             continues_step=False, recover_interrupt=False, attempt_spent=False, recovery="", resume=None):
+             continues_step=False, recover_interrupt=False, attempt_spent=False, recovery="", resume=None,
+             *, preserve_worktree=False):
     """RECOVER_INTERRUPT: the caller recovers an interrupted run (#435), so the result says
     `interrupted`. ATTEMPT_SPENT: the step's one same-vendor second attempt is already used: no
     denial retry, no fallback model. RECOVERY ("resume"|"redo"): this run is itself a recovery
-    dispatch, which gets no denial retry either. RESUME pins the interrupted session and model."""
+    dispatch, which gets no denial retry either. RESUME pins the interrupted session and model.
+    PRESERVE_WORKTREE restores a validated entry checkpoint on discard."""
     env = session.resolve(env)
     why = (f"unknown vendor {vendor}" if vendor not in agents.ADAPTERS
            else env.config.admission_error(vendor, role))
@@ -237,7 +239,8 @@ def dispatch(vendor, role, prompt, tag, cwd, settings="", output="", env=None, h
     with capacity.running(env.config.paths.state, vendor):
         out = _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks,
                         continues_step=continues_step, recover_interrupt=recover_interrupt,
-                        attempt_spent=attempt_spent, recovery=recovery, resume=resume)
+                        attempt_spent=attempt_spent, recovery=recovery, resume=resume,
+                        preserve_worktree=preserve_worktree)
     if out["status"] == "restore_failed":
         # Terminal for every caller: no git command, retry, discard or publication on a worktree
         # whose restore cannot be trusted. The owner decides (#454).
@@ -246,7 +249,7 @@ def dispatch(vendor, role, prompt, tag, cwd, settings="", output="", env=None, h
 
 
 def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, continues_step=False,
-              recover_interrupt=False, attempt_spent=False, recovery="", resume=None):
+              recover_interrupt=False, attempt_spent=False, recovery="", resume=None, preserve_worktree=False):
     # Cooldowns and run counts are the machine's; the run's log is its repository's.
     state, logs = str(env.config.paths.state), str(env.dirs.logs)
     cooldown_hours = int(env.config.scheduling.cooldown_hours or agents.COOLDOWN_HOURS)
@@ -349,6 +352,14 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
                 baseline = readonly.take(cwd, readonly.writable(request, pr_body))
             except GitProbeFailed as exc:
                 return failed(readonly.before_failure(exc))
+        saved = None
+        if preserve_worktree:
+            if probe_failure:
+                return failed(f"RESULT: failed worktree capture: {probe_failure}")
+            try:
+                saved = restart.capture_worktree(cwd, before["ref"], before["head"])
+            except restart.Failed as exc:
+                return failed(f"RESULT: failed worktree capture: {exc}")
         earlier = []   # git control files a first attempt changed, restored before its fallback started
 
         def between():
@@ -416,8 +427,15 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
             return restore_failed(probe_failure, ran)
         if needs_restore and not started_in_operation:
             # A run that started inside an operation (a conflict fix's merge) is the caller's to clean up.
-            if check := restore_run(cwd, before["ref"], before["head"]):
-                return restore_failed(check, ran)
+            if saved is None:
+                if check := restore_run(cwd, before["ref"], before["head"]):
+                    return restore_failed(check, ran)
+            else:
+                try:
+                    restart.restore_worktree(cwd, saved)
+                    restart.verify_worktree(cwd, saved)
+                except restart.Failed as exc:
+                    return restore_failed(str(exc), ran)
         rc, outcome, defer = settle.settle(state, vendor, ran.status, ran.rc, str(run_log), tag,
                                            "" if ran.cooldown_until is None else str(ran.cooldown_until),
                                            ran.outcome, credential=True)

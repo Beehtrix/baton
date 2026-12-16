@@ -637,7 +637,7 @@ def _abort_for(cwd, found):
     return (), "ambiguous git state: sequencer without CHERRY_PICK_HEAD or REVERT_HEAD"
 
 
-def restore_run(cwd, ref, head):
+def restore_run(cwd, ref, head, *, clean=True):
     """Put CWD back on REF (`refs/heads/<branch>`; "HEAD" or "" when it started detached) at HEAD,
     clean, with no git operation in progress. "" on success, else the check that failed. Nothing
     is aborted, checked out or reset once a probe fails; operation state is never deleted by hand."""
@@ -665,9 +665,10 @@ def restore_run(cwd, ref, head):
             return f"git checkout of {branch or 'the detached head'} failed"
         if git(cwd, "reset", "-q", "--hard", head) is None:
             return "git reset --hard failed"
-        git(cwd, "clean", "-qfd")
-        if git(cwd, "status", "--porcelain") != "":
-            return "the worktree is not clean after the restore"
+        if clean:
+            git(cwd, "clean", "-qfd")
+            if git(cwd, "status", "--porcelain") != "":
+                return "the worktree is not clean after the restore"
         if git(cwd, "rev-parse", "--symbolic-full-name", "HEAD") != (f"refs/heads/{branch}" if branch else "HEAD"):
             return "the branch was not restored"
         if git(cwd, "rev-parse", "HEAD") != head:
