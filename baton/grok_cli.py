@@ -49,7 +49,6 @@ TRANSPORT_ERROR = re.compile(
     r"|Cannot use this model[^\n]*\n?[ \t]*Available models:[ \t]*(?:\[\s*\]|$(?!\n[ \t]*(?!\{|\x1e|(?:error|warn(?:ing)?|fatal|exiting)\b)\S))",
     re.IGNORECASE | re.MULTILINE)
 IMAGES = True
-SCAN = False
 ROUTE_FIELDS = frozenset({"model", "effort"})
 EFFORT_REQUIRED = True   # config rejects a grok route without an effort: it is a flag, not part of the model name
 NO_AUTO_MODEL = True     # config rejects the model `auto` on every grok route

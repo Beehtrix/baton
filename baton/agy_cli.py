@@ -38,7 +38,6 @@ QUOTA_WINDOWS = frozenset({"five_hour", "seven_day"})
 # shows as a failed result (RESOURCE_EXHAUSTED / 429).
 QUOTA_ERROR = r"RESOURCE_EXHAUSTED|\b429\b"
 IMAGES = False
-SCAN = False
 ROUTE_FIELDS = frozenset({"model"})
 EMPTY_MODEL_OK = False
 RECORDS_AUTHOR_MODEL = True
