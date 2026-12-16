@@ -1,7 +1,7 @@
 """baton.spec: the spec review loop around a real git worktree, a fake `gh` held in
 memory and stubs for the agent runs. Ported from tests/spec-round.sh (the round note) and
 the spec_loop of run.sh."""
-from conftest import runner_log as logged_text
+from conftest import empty_issue_pages, no_issue_parent, runner_log as logged_text
 import json
 import re
 from pathlib import Path
@@ -122,10 +122,8 @@ class FakeGH:
         if args[0] == "api" and args[1].endswith(f"/issues/{N}/events?per_page=100") and "ready-for-agent" in self.labels:   # the owner applied the label
             event = {"id": 1, "event": "labeled", "actor": {"login": self.owner}, "label": {"name": "ready-for-agent"}}
             return subprocess.CompletedProcess(args, 0, json.dumps([[event]]), "")
-        if args[0] == "api" and "labels=needs-verify" in args[1]:   # an empty needs-verify queue
-            return subprocess.CompletedProcess(args, 0, "[[]]", "")
-        if args[0] == "api" and "/sub_issues?" in args[1]:   # no sub-issues
-            return subprocess.CompletedProcess(args, 0, "[[]]", "")
+        if empty := empty_issue_pages(args):
+            return empty
         if args[0] == "api" and args[1].endswith("/parent"):   # no parent (404) unless a test sets one
             asked = args[1].split("/")[-2]
             if asked == N:
@@ -135,7 +133,7 @@ class FakeGH:
             if down:
                 return subprocess.CompletedProcess(args, 1, "", "HTTP 503 unavailable")
             if answer is None:
-                return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
+                return no_issue_parent(args)
             return subprocess.CompletedProcess(args, 0, json.dumps(answer), "")
         asked_issue = next((a.removeprefix("issue=") for a in args if a.startswith("issue=")), N)
         if head == "api graphql" and asked_issue != N:   # an ancestor's snapshot

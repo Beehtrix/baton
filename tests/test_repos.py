@@ -1,6 +1,6 @@
 """Several watched repositories (#327): their own directories and tools, taken in turn, and the
 one-off move of a single-repository runner's files. Real Sessions, no legacy test adapter."""
-from conftest import runner_log
+from conftest import empty_issue_pages, runner_log, no_issue_parent, open_issue_response
 import gzip
 import json
 from pathlib import Path
@@ -174,17 +174,19 @@ class ByRepo:
     def __init__(self, answers):
         self.answers = answers
 
-    def __call__(self, *args, input=None):
+    def __call__(self, *args, input=None, **kwargs):
         repo = args[args.index("-R") + 1] if "-R" in args else ""
-        if args[0] == "api" and "labels=needs-verify" in args[1]:   # an empty needs-verify queue
-            return subprocess.CompletedProcess(args, 0, "[[]]", "")
-        if args[0] == "api" and "/sub_issues?" in args[1]:   # no sub-issues
-            return subprocess.CompletedProcess(args, 0, "[[]]", "")
+        if empty := empty_issue_pages(args):
+            return empty
+        if args[0] == "api" and args[1].endswith("/parent"):
+            return no_issue_parent(args)
         if args[:2] == ("api", "graphql"):
             fields = dict(value.split("=", 1) for flag, value in zip(args, args[1:]) if flag == "-f")
             repo = f"{fields['owner']}/{fields['repo']}"
         label = args[args.index("--label") + 1] if "--label" in args else ""
         answer = self.answers.get((repo, " ".join(args[:2]), label), [] if args[1:2] == ("list",) else "")
+        if args[:2] == ("issue", "view") and not answer:
+            answer = open_issue_response()
         return subprocess.CompletedProcess(args, 0, answer if isinstance(answer, str) else json.dumps(answer), "")
 
 

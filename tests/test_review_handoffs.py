@@ -902,9 +902,12 @@ def test_review_feedback_transport_waits_and_lost_budget_hands_off_before_lookup
     monkeypatch.setattr(review.pr_helpers, "gh", unavailable)
     assert loop.run(fixer="grok", reviewer="claude") == 75
     now = 1_059
-    before = len(loop.gh.calls())
+    def lookups():   # the owner-action hold reads (ADR 0053) are no lookup of the review's feedback
+        return [args for args in loop.gh.calls()
+                if args[:2] != ["issue", "view"] and not (args[0] == "api" and args[1].endswith("/parent"))]
+    before = len(lookups())
     assert resume_split_review(loop) == 75
-    assert len(loop.gh.calls()) == before
+    assert len(lookups()) == before
     now = 1_060
     assert resume_split_review(loop) == 75
     now = 1_360

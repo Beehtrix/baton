@@ -18,6 +18,7 @@ from . import checkpoint, handoff, inherit, names
 CALL_LIMIT = 20          # seconds per GitHub call
 PASS_BUDGET = 60         # seconds for one listing pass
 HOUR = 3600
+NO_PARENT = object()   # a confirmed /parent 404, distinct from an unreadable response
 
 SPEC_PENDING = (
     "spec_comments_read_failed", "spec_decisions_read_failed", "spec_adr_tracking_read_failed",
@@ -175,7 +176,7 @@ def cap_allows(priority, pending, deferred, cap):
     return len(pending) - len(deferred) < cap and len(pending) < cap + 1
 
 
-HOLD_LABELS = ("ready-for-human", "needs-info", "agent-wip", "needs-verify", "decision")
+HOLD_LABELS = ("ready-for-human", "needs-info", "agent-wip", "needs-verify", "decision", "owner-action")
 
 
 class SubIssues(NamedTuple):
@@ -250,10 +251,44 @@ def closing_authorized(gh_json, repo, issue, owner, labels=None, *, cache=None, 
     return child_origin(gh_json, repo, issue, owner, cache=cache) is not None and never_closed(gh_json, repo, issue)
 
 
-def admission(gh_json, repo, issue, owner, *, labels=None, cache=None, updated_at=None):
-    """Whether ISSUE may start, reading its sub-issues now: the guard before any vendor is launched."""
+def label_names(labels):
+    return {label.get("name") for label in labels if isinstance(label, dict)}
+
+
+def owner_action_hold(gh_json, repo, issue, *, labels=None):
+    """Why ISSUE waits for the owner's work (ADR 0053), or None. LABELS, when supplied, came
+    from the open issue listing. A closed ancestor's label has no effect, and the walk continues."""
+    number = int(issue)
+    for depth in range(inherit.MAX_DEPTH + 1):
+        if depth or labels is None:
+            data = gh_json("issue", "view", str(number), "-R", repo, "--json", "labels,state")
+            if not isinstance(data, dict) or data.get("state") not in ("OPEN", "CLOSED"):
+                return f"#{number} cannot be read"
+            labels = data.get("labels") if data["state"] == "OPEN" else []
+            if not isinstance(labels, list) or any(not isinstance(label, dict)
+                                                  or not isinstance(label.get("name"), str) for label in labels):
+                return f"#{number} cannot be read"
+            labels = label_names(labels)
+        if "owner-action" in labels:
+            return f"#{number} carries owner-action (ADR 0053)"
+        if depth == inherit.MAX_DEPTH:
+            break
+        link, parent, _ = parent_link(repo, number, gh_json=gh_json)
+        if link == "none":
+            return None
+        if link != "found":
+            return f"parent of #{number} unreadable"
+        number = parent
+    return None
+
+
+def admission(gh_json, repo, issue, owner, *, labels=None, cache=None, updated_at=None, check_hold=True):
+    """Whether ISSUE may start, reading its sub-issues now: the guard before any vendor is launched.
+    CHECK_HOLD False is for a caller that has already checked the issue's path for owner-action."""
     read = read_sub_issues(gh_json, repo, issue)
     reasons = wait_reasons(None if read is None else read.open)
+    if check_hold and (hold := owner_action_hold(gh_json, repo, issue, labels=labels)):
+        reasons.append(hold)
     closing = False
     if not reasons and read and read.closed:   # a parent, every sub-issue closed
         closing = closing_authorized(gh_json, repo, issue, owner, labels, cache=cache, updated_at=updated_at)
@@ -312,21 +347,16 @@ def inherited(gh_json, repo, issue, owner):
     return inherit.parent_of(gh_json, repo, issue) is not None and not owner_ready(gh_json, repo, issue, owner)
 
 
-def parent_link(repo, issue):
-    """(state, number, login) of ISSUE's native parent, read through the shared GitHub client without a
-    failure log. State: "none" (HTTP 404), "foreign" (another repository), "failed" (any other failure or
-    an unusable answer) or "found"; LOGIN is who opened the parent."""
-    from . import pr as pr_helpers
-    result = pr_helpers.gh("api", f"repos/{repo}/issues/{issue}/parent", quiet=True)
-    if pr_helpers.mint_failed(result):
-        return "failed", None, ""   # inheritance unknown: a 404 from the installation lookup is not "no parent"
-    if result.returncode != 0:
-        text = f"{result.stdout or ''}{result.stderr or ''}"
-        return ("none" if re.search(r"\b404\b|Not Found", text) else "failed"), None, ""
-    try:
-        data = json.loads(result.stdout)
-    except (TypeError, ValueError):
-        return "failed", None, ""
+def parent_request(args):
+    return len(args) == 2 and args[0] == "api" and args[1].endswith("/parent")
+
+
+def parent_link(repo, issue, *, gh_json=None):
+    """The state, number and author login of ISSUE's parent using the caller's GitHub reader."""
+    path = f"repos/{repo}/issues/{issue}/parent"
+    data = default_gh_json("api", path, limit=None) if gh_json is None else gh_json("api", path)
+    if data is NO_PARENT:
+        return "none", None, ""
     if not isinstance(data, dict) or type(data.get("number")) is not int:
         return "failed", None, ""
     number = inherit.parent_number(data, repo)
@@ -377,7 +407,7 @@ def inherited_descendants(gh_json, repo, parent, children, owner, found, *, nest
             skip(child, f"cannot verify it inherits #{parent}'s authorization")
             continue
         label_names = [label["name"] for label in data.get("labels") or []]
-        admitted = admission(gh_json, repo, child, owner, labels=label_names)
+        admitted = admission(gh_json, repo, child, owner, labels=label_names, check_hold=False)
         log_wait_reasons(child, admitted.reasons, log)
         if admitted.open:   # a middle parent is no candidate itself; its sub-issues are checked in turn
             if depth >= inherit.MAX_DEPTH:
@@ -415,8 +445,12 @@ def ready_candidates(gh_json, repo, *, owner, only=None, cache=None, log=None):
             if log:
                 log(f"#{number}: skipped; cannot verify ready-for-agent was applied by {owner}")
             continue
+        if hold := owner_action_hold(gh_json, repo, number, labels=label_names):
+            if log:
+                log(f"#{number}: skipped; {hold}")
+            continue
         admitted = admission(gh_json, repo, number, owner, labels=label_names, cache=cache,
-                             updated_at=item.get("updatedAt"))
+                             updated_at=item.get("updatedAt"), check_hold=False)
         children, reasons = admitted.open, admitted.reasons
         log_wait_reasons(number, reasons, log)
         if children:    # a parent with an open sub-issue is no candidate itself; its sub-issues may be
@@ -719,12 +753,18 @@ def _turns(due, listings, *, order, last_child, born, now, dropped, hour, weight
 
 
 def default_gh_json(*args, limit=CALL_LIMIT, until=None, quiet=False, on_failure=None, **app):
-    """GitHub JSON via baton.pr.gh; None on failure. The call and its retries end by UNTIL
+    """GitHub JSON via baton.pr.gh; NO_PARENT on a /parent 404, None on failure. Calls end by UNTIL
     (`time.time()`). APP carries pr.gh's `app` and `on_mint_failure` when the caller has them.
     ON_FAILURE(reason) hears why a call failed: ` (gh: <stderr>)` or ` (unreadable response)`."""
     from . import pr as pr_helpers
-    result = pr_helpers.gh(*args, limit=limit, until=until, quiet=quiet, **app)
+    parent = parent_request(args)
+    result = pr_helpers.gh(*args, limit=limit, until=until, quiet=quiet or parent, **app)
     if result.returncode != 0:
+        if parent and not pr_helpers.mint_failed(result):
+            status = re.search(r"\bHTTP (\d{3})\b", f"{result.stderr or ''}\n{result.stdout or ''}")
+            if (status and status[1] == "404") or (not status and (result.stderr or "").strip()
+                                                  in ("Not Found", "gh: Not Found")):
+                return NO_PARENT
         if on_failure:
             on_failure(pr_helpers.why(result) or f" (gh exited {result.returncode})")
         return None

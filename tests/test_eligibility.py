@@ -1,4 +1,6 @@
 """Shared read-only eligibility for the serve supervisor and the tick (#291, ADR 0012)."""
+from conftest import no_issue_parent, open_issue_response
+from dataclasses import replace
 import json
 import subprocess
 import time
@@ -24,6 +26,11 @@ class FakeGH:
         self.calls.append(list(args))
         head = " ".join(args[:2])
         answer = self.answers.get(head)
+        if head not in self.answers:
+            if eligibility.parent_request(args):
+                return eligibility.NO_PARENT
+            if args[:2] == ("issue", "view"):
+                return open_issue_response()
         if head not in self.answers and len(args) > 1 and "/sub_issues?" in args[1]:
             return [[]]    # no sub-issues unless a test says otherwise
         if callable(answer):
@@ -329,6 +336,8 @@ class PassGH:
     def __call__(self, *args):
         self.calls.append(args)
         self.t += self.seconds
+        if eligibility.parent_request(args):
+            return eligibility.NO_PARENT
         if args[0] == "api" and "labels=needs-verify" in args[1]:
             return [[]]
         if args[0] == "api" and "/sub_issues?" in args[1]:
@@ -350,10 +359,10 @@ def test_list_due_lists_every_repository_without_a_write(tmp_path):
 
 
 def test_list_due_fails_the_repositories_not_listed_within_the_pass_budget(tmp_path):
-    gh = PassGH(seconds=12)   # five calls per repository: 60 s for the first one
+    gh = PassGH(seconds=10)   # six calls per repository: 60 s for the first one
     found = eligibility.list_due(two_repos(tmp_path), REPOS, gh_json=gh, clock=lambda: gh.t)
     assert not found["acme/app"].failed and found["acme/shop"].failed
-    assert len(gh.calls) == 5
+    assert len(gh.calls) == 6
 
 
 def test_list_due_stops_between_calls(tmp_path):
@@ -386,6 +395,30 @@ def test_a_listing_call_and_its_retries_end_within_the_call_and_pass_bounds(tmp_
     eligibility.list_due(two_repos(tmp_path), REPOS[:1], clock=lambda: now[0], budget=budget)
     assert limits == [bound]
     assert now[0] - 1000 == bound
+
+
+def test_a_parent_read_uses_the_current_app_and_the_listing_call_bound(tmp_path, monkeypatch):
+    app = object()
+    loaded = replace(two_repos(tmp_path), github_app=app)
+    reads = []
+
+    def gh(*args, **kwargs):
+        if args[0] == "api" and args[1].endswith("/parent"):
+            reads.append((kwargs.get("app"), kwargs.get("limit"), kwargs["until"]))
+            return no_issue_parent(args)
+        if args[0] == "api" and "/events?" in args[1]:
+            return done(args, out=json.dumps(labelled_by_owner(1, "acme-owner")))
+        if args[0] == "api":
+            return done(args, out="[[]]")
+        if args[:2] == ("issue", "list") and "ready-for-agent" in args:
+            return done(args, out=json.dumps([issue(1)]))
+        return done(args)
+
+    monkeypatch.setattr(pr_helpers, "gh", gh)
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    found = eligibility.list_due(loaded, REPOS[:1], clock=lambda: 0, call_limit=5)
+    assert [candidate.number for candidate in found[REPOS[0]].candidates] == [1]
+    assert reads == [(app, 5, 1005.0)]
 
 
 # --- the reason of a failed listing in runner.log (#1027) -------------------------------------------
@@ -428,7 +461,7 @@ def test_a_token_in_the_gh_stderr_is_redacted_from_the_listing_failed_line(tmp_p
 
 
 def test_a_pass_budget_cut_before_list_repository_is_logged(tmp_path):
-    gh, lines = PassGH(seconds=12), []
+    gh, lines = PassGH(seconds=10), []
     found = eligibility.list_due(two_repos(tmp_path), REPOS, gh_json=gh, clock=lambda: gh.t, log=lines.append)
     assert found["acme/shop"].failed
     assert failures(lines) == ["acme/shop: listing failed (pass budget reached)"]
@@ -613,7 +646,6 @@ def test_a_blocked_queue_still_reports_in_flight_work(tmp_path):
 
 
 def test_list_due_applies_each_repositorys_own_limit(tmp_path):
-    from dataclasses import replace
     cfg = two_repos(tmp_path)
     cfg = replace(cfg, repos=(replace(cfg.repos[0], needs_verify_limit=2), replace(cfg.repos[1], needs_verify_limit=5)))
 

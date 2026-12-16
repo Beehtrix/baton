@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 
@@ -24,6 +25,20 @@ def alive(pid):
         return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
     except OSError:
         return False
+
+
+def empty_issue_pages(args):
+    """An empty needs-verify queue or sub-issue list from a paginated API read."""
+    if args[0] == "api" and ("labels=needs-verify" in args[1] or "/sub_issues?" in args[1]):
+        return subprocess.CompletedProcess(args, 0, "[[]]", "")
+
+
+def no_issue_parent(args):
+    return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
+
+
+def open_issue_response():
+    return {"state": "OPEN", "labels": []}
 
 
 def runner_log(logs):

@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from baton import bootstrap, config, migrate, serve
+from baton import bootstrap, config, eligibility, migrate, serve
 from test_repos import SHOP, TWO
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -538,10 +538,11 @@ def test_hour_idle_repository_gets_no_new_issue_ahead_of_new_candidates(tmp_path
 
 def test_the_owner_check_is_cached_across_passes_and_a_failed_read_is_retried(tmp_path):
     from functools import partial
-    from baton import eligibility
     events, failures = [], [None]   # the first events read fails
 
     def gh(*args):
+        if eligibility.parent_request(args):
+            return eligibility.NO_PARENT
         if args[0] == 'api':
             events.append(args[1])
             return failures.pop() if failures else [[]]
@@ -577,6 +578,8 @@ class RepoGH:
 
     def __call__(self, *args):
         self.calls.append(args)
+        if eligibility.parent_request(args):
+            return eligibility.NO_PARENT
         if args[0] == 'api' and 'labels=needs-verify' in args[1]:   # an empty needs-verify queue
             return [[]]
         if args[0] == 'api' and '/sub_issues?' in args[1]:   # no sub-issues
@@ -598,7 +601,6 @@ class RepoGH:
 def _listed_world(tmp_path, gh):
     """A one-slot supervisor whose passes run the real listing over GH. No hourly turn is due."""
     from functools import partial
-    from baton import eligibility
     from baton.config import repo_dirs
     world = World(tmp_path, TWO, max_parallel=1)
     world.supervisor.list_repos = partial(eligibility.list_due, gh_json=gh)
@@ -722,7 +724,6 @@ def test_a_barred_turn_that_ran_nothing_is_suppressed_only_under_that_bar(tmp_pa
 
 
 def test_yielded_work_gets_no_plain_turn_beside_a_waiting_higher_candidate():
-    from baton import eligibility
     listings = {APP: _flying(APP, 3, '5'), SHOP_: _listing(SHOP_, priority_issue=9, priority=0),
                 SITE_: _listing(SITE_, priority_issue=2, priority=0)}
     order = [SITE_, SHOP_, APP]

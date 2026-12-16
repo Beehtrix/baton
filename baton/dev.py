@@ -5,7 +5,7 @@ the runner verifies, pushes and opens the PR, and the review loop runs. `run(tic
 item body; it returns the exit code (80: the item ended, the tick may chain on).
 """
 
-from . import git_retry, session
+from . import eligibility, git_retry, session
 import json
 import os
 from pathlib import Path
@@ -253,6 +253,9 @@ def resume_opening(tick, path):
     issue = path.name.removeprefix("pr-opening-").removesuffix(".json")
     if not (issue.isascii() and issue.isdecimal()):
         tick.log(f"PR opening record {path.name} has no issue number, skipped")
+        return 0
+    if hold := eligibility.owner_action_hold(tick.gh_json, tick.gh_repo, issue):
+        tick.log(f"#{issue}: PR opening waits; {hold}")
         return 0
     known = {}
     try:

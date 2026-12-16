@@ -9,10 +9,6 @@ READY = "ready-for-human"
 PAGE = 100
 
 
-def label_names(labels):
-    return {label.get("name") for label in labels if isinstance(label, dict)}
-
-
 def ready_issues(gh_json, repo):
     """Issue numbers whose same-repository agent-branch PR is open and ready-for-human, or None
     when the open PRs cannot be read completely."""
@@ -33,7 +29,7 @@ def ready_issues(gh_json, repo):
     found = set()
     for pull in prs:
         number = names.issue_of(pull.get("headRefName"))
-        if (number and isinstance(pull.get("labels"), list) and READY in label_names(pull["labels"])
+        if (number and isinstance(pull.get("labels"), list) and READY in eligibility.label_names(pull["labels"])
                 and str(pull.get("head_repo")).lower() == repo.lower()):
             found.add(int(number))
     return found

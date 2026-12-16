@@ -1,7 +1,7 @@
 """baton.tick and baton.dev: the tick's order, the item boundary and the dev run, around
 a real git clone, a fake `gh` and stubs for the agent runs. Ported from tests/cooldown.sh (the
 production item boundary) and the control flow of python -m baton."""
-from conftest import fake_agent_run, runner_log
+from conftest import fake_agent_run, no_issue_parent, open_issue_response, runner_log
 import fcntl
 import hashlib
 import json
@@ -41,8 +41,10 @@ class FakeGH:
         if head in self.fails:
             return subprocess.CompletedProcess(args, 1, "", "boom")
         if args[0] == "api" and args[1].endswith("/parent") and head not in self.answers:
-            return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")   # no parent
+            return no_issue_parent(args)
         answer = self.answers.get(head, "[]" if list(args[1:2]) == ["list"] else "")
+        if head == "issue view" and head not in self.answers and not graphql:
+            answer = open_issue_response()
         if head.startswith(VERIFY_HEAD) and head not in self.answers:
             answer = "[[]]"   # an empty needs-verify queue, as `--paginate --slurp` returns it
         if args[0] == "api" and "/sub_issues?" in args[1] and head not in self.answers:
@@ -52,6 +54,8 @@ class FakeGH:
         if callable(answer):
             issue = next(arg.removeprefix("issue=") for arg in args if arg.startswith("issue=")) if graphql else None
             answer = answer(("issue", "view", issue, "--json", "title,body,comments") if graphql else args)
+        if head == "issue view" and not graphql and args[-1] == "labels,state" and isinstance(answer, dict):
+            answer = {**open_issue_response(), **answer}
         if graphql and (
                 "issue view" not in self.answers or isinstance(answer, dict) and "comments" not in answer):
             answer = {"title": "Issue", "body": "Body", **(answer if isinstance(answer, dict) else {}), "comments": [

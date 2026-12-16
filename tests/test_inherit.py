@@ -1,5 +1,6 @@
 """Authorization inheritance for native sub-issues (#482, #842; ADR 0021, ADR 0051): the decision in
 baton.inherit and its callers, on a fake GitHub client."""
+from conftest import open_issue_response
 import json
 
 import pytest
@@ -38,7 +39,7 @@ def world(state, *, children=None, parent_labels=("ready-for-agent",), parent_by
                                  "blockedBy": {"nodes": [], "totalCount": 0}}]
     gh.answers[api("issues/7/events?per_page=100")] = labelled_by_owner(1, parent_by)
     views = gh.views = {}
-    gh.answers["issue view"] = lambda args: views.get(int(args[2]))
+    gh.answers["issue view"] = lambda args: views.get(int(args[2]), open_issue_response())
     attach(gh, 7, children or {})
     return gh
 

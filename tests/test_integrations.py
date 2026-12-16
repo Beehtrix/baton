@@ -1,6 +1,6 @@
 """Linear and Telegram are optional, and the runner's credentials come from its environment or a
 private env file (#328). Real Sessions on a minimal config, no legacy test adapter."""
-from conftest import runner_log
+from conftest import runner_log, no_issue_parent, open_issue_response
 import json
 import re
 from pathlib import Path
@@ -195,13 +195,17 @@ class GH:
     def __init__(self, answers=None):
         self.calls, self.answers = [], dict(answers or {})
 
-    def __call__(self, *args, input=None):
+    def __call__(self, *args, input=None, **kwargs):
         self.calls.append(list(args))
         answer = self.answers.get(" ".join(args[:2]), "[]" if list(args[1:2]) == ["list"] else "")
+        if args[:2] == ("issue", "view") and not answer:
+            answer = open_issue_response()
         if args[0] == "api" and "labels=needs-verify" in args[1]:
             answer = "[[]]"   # an empty needs-verify queue
         if args[0] == "api" and "/sub_issues?" in args[1] and " ".join(args[:2]) not in self.answers:
             answer = "[[]]"   # no sub-issues
+        if args[0] == "api" and args[1].endswith("/parent") and " ".join(args[:2]) not in self.answers:
+            return no_issue_parent(args)
         answer = answer(args) if callable(answer) else answer
         return subprocess.CompletedProcess(args, 0, answer if isinstance(answer, str) else json.dumps(answer), "")
 
@@ -221,7 +225,7 @@ def test_without_linear_owner_actions_go_to_a_github_issue(bound, monkeypatch):
     after_merge.owner_actions(5, "7")
     create, = fake.ran("issue", "create")
     body = create[create.index("--body") + 1]
-    assert "ready-for-human" in create and "Rotate the webhook secret" in body
+    assert "owner-action" in create and "Rotate the webhook secret" in body
     assert "Linear is not configured" in body and "failed" not in body
 
 

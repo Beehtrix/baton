@@ -118,6 +118,8 @@ class Tick:
         return result.stdout if result.returncode == 0 else None
 
     def gh_json(self, *args):
+        if eligibility.parent_request(args):
+            return eligibility.default_gh_json(*args, limit=None)
         out = self.gh(*args)
         try:
             return json.loads(out) if out is not None else None
@@ -834,6 +836,11 @@ class Tick:
                 path.unlink(missing_ok=True)
                 return 0
         self.active["pr"] = str(pr)
+        if str(saved.get("ISSUE") or "").isdecimal() and (
+                hold := eligibility.owner_action_hold(self.gh_json, self.gh_repo, saved["ISSUE"])):
+            self.log(f"PR #{pr}: review waits; {hold}")
+            self.tried.add(("held-review", pr))
+            return 0
         rc = self.review_loop(pr, saved.get("wt", ""), saved.get("note", ""), saved.get("fixer", ""),
                               saved.get("reviewer", ""), issue=saved.get("ISSUE", ""))
         return 75 if rc == 75 else 80
@@ -848,13 +855,14 @@ class Tick:
             return stopped
         pr = self.force_review
         pushes = self.fix_push_episodes()
-        if pr in pushes or pr in self.fix_stopped:
+        if pr in pushes or pr in self.fix_stopped or ("held-review", pr) in self.tried:
             return None
         if not pr:
             listed = self.gh_json("pr", "list", "-R", self.gh_repo, "--state", "open", "--label", "agent-review",
                                   "--limit", "20", "--json", "number") or []
             pr = str(min((p["number"] for p in listed if str(p["number"]) not in pushes
                           and str(p["number"]) not in self.fix_stopped
+                          and ("held-review", str(p["number"])) not in self.tried
                           and not self.comment_post_pending(str(p["number"]))
                           and self.resumes("pr", p["number"])), default=""))
         if not pr:
@@ -933,7 +941,7 @@ class Tick:
             done = self.attempt(lambda pr=pr, episodes=episodes: self.resume_standalone_push(pr, episodes))
             if done is not None:
                 return done
-        if self.force_pr in pushes or self.force_pr in self.fix_stopped:
+        if self.force_pr in pushes or self.force_pr in self.fix_stopped or ("held-review", self.force_pr) in self.tried:
             return None
         if self.force_pr:
             head_ref = (self.gh("pr", "view", self.force_pr, "-R", self.gh_repo, "--json", "headRefName",
@@ -945,6 +953,7 @@ class Tick:
             listed = sorted((p for p in listed if (issue := names.issue_of(p["headRefName"]))
                              and (only is None or issue in only)
                              and ("fix", str(p["number"])) not in self.tried
+                             and ("held-review", str(p["number"])) not in self.tried
                              and str(p["number"]) not in pushes
                              and not self.comment_post_pending(str(p["number"]))
                              and (only is not None or self.resumes("pr", p["number"]))), key=lambda p: p["number"])

@@ -276,7 +276,7 @@ def test_linear_failure_falls_back_to_github(gh, linear, tmp_path):
     gh.set(body="## Before release\n- FAIL one — detail\n- Works")
     after_merge.owner_actions(5, "")
     [issue] = gh.created()
-    assert issue["label"] == "ready-for-human"
+    assert issue["label"] == "owner-action"
     assert issue["title"] == "Before the next release: owner actions"
     assert issue["body"] == ("Filing these in Linear failed, so they are here instead (principle P-3).\n\n"
                              "### From PR #5\n\n- FAIL one — detail\n")
@@ -366,7 +366,7 @@ def test_without_an_open_list_a_new_one_is_filed(gh, linear):
     gh.set(body="## Before release\n- FAIL One")
     after_merge.owner_actions(5, "7")
     [issue] = gh.created()
-    assert issue["title"] == LIST_TITLE and issue["labels"] == ["ready-for-human"]
+    assert issue["title"] == LIST_TITLE and issue["labels"] == ["owner-action"]
     assert issue["body"].endswith("### From PR #5 (issue #7)\n\n- FAIL One\n")
     assert gh_calls(gh, "issue", "comment") == []
 
@@ -597,8 +597,8 @@ def test_owner_actions_falls_back_to_unlabelled_when_label_stays_missing(gh, lin
     assert issue["labels"] == [] and issue["title"].startswith("Before the next release")
     log = log_lines(tmp_path)
     assert ("PR #5: owner actions: issue create missing label "
-            "(gh: could not add label: 'ready-for-human' not found)") in log
-    assert ("PR #5: owner actions (Linear failed) without label ready-for-human — apply it | "
+            "(gh: could not add label: 'owner-action' not found)") in log
+    assert ("PR #5: owner actions (Linear failed) without label owner-action — apply it | "
             "https://github.com/owner/app/issues/900") in log
     assert sum(1 for c in gh.calls() if c[:2] == ["issue", "create"]) == 3
 
@@ -719,9 +719,10 @@ def test_follow_ups_author_markers_for_side_bugs_nits_and_owner_actions(gh, tmp_
     # Combined follow-up has items from both claude (PR body) and codex (review nits) -> no marker
     fu_issue = next(c for c in created if c["title"].startswith("Follow-ups from #20:"))
     assert "<!-- baton-author:" not in fu_issue["body"]
-    # Owner-actions (ready-for-human) gets no marker
+    # The owner-actions issue gets no marker
     owner_issue = next(c for c in created if c["title"].startswith("Before the next release:"))
     assert "<!-- baton-author:" not in owner_issue["body"]
+    assert owner_issue["label"] == "owner-action"   # Linear is off here
 
 
 def role_marker(kind, model=None):
