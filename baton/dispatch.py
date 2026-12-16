@@ -81,6 +81,9 @@ def plan(vendor, role, env):
     )
     chosen = tiers.choice(env, role, runtime.issue, runtime.pr)
     key, route = models.resolve(role, vendor, followup=followup, tier=chosen.tier)
+    if role in ("spec_review", "spec") and runtime.spec_previous_model is not None:
+        route = replace(route, model=vendors.spec_model(
+            env.config, role, vendor, runtime.spec_previous_model, followup=followup, tier=chosen.tier))
     if role == "review" and runtime.review_model:
         route = replace(route, model=runtime.review_model)
     if role == "fix" and runtime.fix_model:

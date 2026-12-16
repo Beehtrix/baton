@@ -1070,20 +1070,21 @@ def test_a_paused_revision_resumes_with_its_commits(loop):
     assert [r["role"] for r in loop.runs[2:]] == ["spec", "spec_review"]
 
 
-def test_codex_after_codex_needs_a_known_different_model(loop, monkeypatch):
+@pytest.mark.parametrize("reported,mode", [
+    ("gpt-a", "same-model-fresh-context"),
+    ("gpt-b", "same-vendor-different-model"),
+    ("unknown", "same-model-fresh-context"),
+])
+def test_codex_after_codex_accepts_and_labels_the_reported_model(loop, monkeypatch, reported, mode):
     monkeypatch.setattr(spec.Spec, "pick", lambda self, role, candidates, last_vendor, other_model, **_: "codex")
     loop.gh.comments.append({"author": {"login": "owner"}, "body": "<!-- baton-spec-reply round=1 by=codex -->\nx"})
-    Path(loop.env["LOGS"], "runner.log").write_text("2026-10-27 10:00:00 [owner/app] end issue-516-spec-reply-1 rc=0 SPEC: revised model=gpt-a\n")
-    same = {**ACCEPT, "model": "gpt-a"}
-    loop.script = [same]
-    assert loop.run() is False
-    assert not loop.gh.posted("<!-- baton-verdict") and "ready-for-human" in loop.gh.labels
-    loop.gh.labels = {"needs-triage"}
-    other = {**ACCEPT, "model": "gpt-b"}
-    loop.script = [other]
+    Path(loop.env["LOGS"], "runner.log").write_text(
+        f"2026-10-27 10:00:00 [owner/app] end issue-{N}-spec-reply-1 rc=0 SPEC: revised model=gpt-a\n")
+    loop.script = [{**ACCEPT, "model": reported}]
     assert loop.run() is True
     [verdict] = loop.gh.posted("<!-- baton-verdict: accept by=codex")
-    assert "Review mode: same-vendor-different-model (codex/gpt-b after codex/gpt-a)." in verdict
+    assert f"Review mode: {mode} (codex/{reported} after codex/gpt-a)." in verdict
+    assert "ready-for-human" not in loop.gh.labels
 
 
 def test_a_quota_in_a_revision_publishes_no_reply_and_no_handoff_and_the_retry_resumes_it(loop):

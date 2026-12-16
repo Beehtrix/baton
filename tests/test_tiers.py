@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from baton import config, pick, recovery, session, tiers, vendors
+from baton import config, dispatch, pick, recovery, session, tiers, vendors
 from baton.common import Deferred, Exhausted
 from conftest import FULL, without_tier_tables
 
@@ -153,7 +153,7 @@ def test_a_saved_retry_keeps_a_same_vendor_reviewer_on_any_tier(env, tmp_path, m
     assert select() == "claude"
 
 
-def test_the_known_distinct_spec_policy_keeps_the_tier_route(env, tmp_path, monkeypatch):
+def test_the_spec_fallback_uses_a_distinct_model_even_with_a_light_route(env, tmp_path, monkeypatch):
     env = with_routes(env, tmp_path, monkeypatch,
                       '\n[models.routes.spec_review_light]\ncodex = { model = "codex_fast" }\n')
     for vendor in ("claude", "grok"):
@@ -165,8 +165,9 @@ def test_the_known_distinct_spec_policy_keeps_the_tier_route(env, tmp_path, monk
 
     assert choose() == "codex"   # standard review runs codex_strong, another model than the writer's
     tiers.write(env, "142", {"spec_review": "light"})
-    with pytest.raises(Deferred):
-        choose()
+    assert choose() == "codex"
+    assert dispatch.configure("codex", "spec_review", env.with_runtime(
+        issue="142", spec_previous_model="gpt-6.2-sol"))[0] == "gpt-6.2-astra"
 
 
 @pytest.mark.parametrize("choice, listed, expected", [

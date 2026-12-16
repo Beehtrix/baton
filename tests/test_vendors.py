@@ -556,9 +556,9 @@ class VendorTests(unittest.TestCase):
         result, rc = review(False)   # base spec_review route: Opus, distinct from the Sonnet revision
         self.assertEqual((result["vendor"], rc), ("claude", 0))
         self.assertEqual(result["review_mode"], "same-vendor-different-model")
-        self.assertNotEqual(review(True)[0]["vendor"], "claude")   # follow-up route is Sonnet: refused
+        self.assertEqual(review(True)[0]["review_mode"], "same-vendor-different-model")
 
-    def test_spec_reviewer_falls_back_only_with_distinct_model(self):
+    def test_spec_reviewer_prefers_a_distinct_configured_model(self):
         for vendor in ("claude", "grok"):
             Path(self.state, f"{vendor}-cooldown-until").write_text(str(NOW + LONG_REST))
         with patch.dict(os.environ, {"MODEL_CODEX_SPEC_REVIEW": "gpt-6.1-sol"}):
@@ -569,7 +569,19 @@ class VendorTests(unittest.TestCase):
             result, rc = vendors.pick(self.state, POOL, "spec_reviewer", [*POOL, "grok"],
                                       exclude=["codex"], by="contrib", now=NOW,
                                       other_model="gpt-6.2-astra")
-            self.assertEqual((result["vendor"], rc), ("", 75))
+            self.assertEqual((result["vendor"], rc), ("codex", 0))
+            self.assertEqual(result["review_mode"], "same-vendor-different-model")
+
+    def test_single_model_vendor_requires_the_role_grant_for_spec_fallback(self):
+        def select(role):
+            return vendors.pick(self.state, POOL, role, ["grok"], exclude=["grok"], by="contrib",
+                                now=NOW, other_model="grok-4.7")
+
+        result, rc = select("spec_reviewer")
+        self.assertEqual((result["vendor"], rc), ("grok", 0))
+        self.assertEqual(result["review_mode"], "same-model-fresh-context")
+        result, rc = select("reviser")
+        self.assertEqual((result["vendor"], rc), ("", 75))
 
     # --- ADR 0002: same-vendor review waits out short blocks ---
     def codex_pr(self, pr):

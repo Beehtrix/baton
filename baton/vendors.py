@@ -299,16 +299,17 @@ def same_vendor_review(vendor):
 def models_distinct(vendor, first, second):
     """Two model identities of VENDOR differ: by the adapter's distinct_models(a, b) when it has
     one (Claude's aliases and IDs), else both are known and unequal."""
+    if any(not name or name.lower() in ("unknown", "auto") for name in (first, second)):
+        return False
     distinct = getattr(agents.ADAPTERS[vendor], "distinct_models", None)
     if distinct is not None:
         return bool(distinct(first, second))
-    return all(value and value != "unknown" for value in (first, second)) and first != second
+    return first != second
 
 
 def spec_same_vendor(vendor):
-    """VENDOR's policy for a spec round after its own (ADR 0004): "known-distinct-model" (review
-    and revision, on two known models, the base review route kept), "alternating-phase" (the other
-    phase's route, models compared by models_distinct) or "" (never)."""
+    """Legacy route preference for a spec round after the same vendor (ADR 0004).
+    The base or alternating phase is preferred. Fallback eligibility is shared (ADR 0057)."""
     adapter = agents.ADAPTERS.get(vendor)
     return getattr(adapter, "SPEC_SAME_VENDOR", "") if adapter else ""
 
@@ -316,6 +317,30 @@ def spec_same_vendor(vendor):
 def alternating_spec_vendor():
     """The first adapter whose spec rounds alternate phase after its own, or ''."""
     return next((vendor for vendor in agents.ADAPTERS if spec_same_vendor(vendor) == "alternating-phase"), "")
+
+
+def spec_model(config, role, vendor, previous, *, followup=False, tier="standard"):
+    """Prefer a distinct configured spec model for a same-vendor round (ADR 0057)."""
+    models = config.models
+    base = models.route(role, vendor, followup=followup, tier=tier).model
+    opposite = "spec" if role == "spec_review" else "spec_review"
+    configured = [base, models.route(role, vendor, followup=not followup, tier=tier).model]
+    for phase in (False, True):
+        try:
+            configured.append(models.route(opposite, vendor, followup=phase, tier=tier).model)
+        except StopIteration:
+            break   # this vendor need not be configured for the opposite role
+    configured.extend(route.model for name, provider, route in models.routes
+                      if provider == vendor and name in (role, opposite))
+    configured.extend(config.vendor(vendor).fallback_models)
+    return next((model for model in configured if models_distinct(vendor, model, previous)), base)
+
+
+def spec_fallback_mode(vendor, model, previous):
+    """Name the independence the reported models establish (ADR 0057)."""
+    if models_distinct(vendor, model, previous):
+        return "same-vendor-different-model"
+    return "same-model-fresh-context"
 
 
 def same_vendor_review_mode(state, pr, vendor, model):
@@ -515,15 +540,11 @@ def pick(state, pool, role, candidates, current="", pr="", exclude=(), by="pool"
     if role in ("reviser", "spec_reviewer"):
         route_role = "spec" if role == "reviser" else "spec_review"
         for same in candidates:
-            policy = spec_same_vendor(same)
-            if same not in excluded or not policy:
+            if same not in excluded:
                 continue
-            # "alternating-phase": the caller picks the route that differs from OTHER_MODEL (owner rule
-            # 2026-11-24: never stall on independence); "known-distinct-model": the base route.
-            followup = spec_followup if policy == "alternating-phase" else False
-            model = session.resolve().config.models.route(route_role, same, followup=followup, tier=tier).model
-            if models_distinct(same, model, other_model):
-                fallbacks[same] = "same-vendor-different-model"
+            followup = spec_followup and spec_same_vendor(same) == "alternating-phase"
+            model = spec_model(config, route_role, same, other_model, followup=followup, tier=tier)
+            fallbacks[same] = spec_fallback_mode(same, model, other_model)
         if role == "spec_reviewer" and avoid_author and avoid_author in candidates and avoid_author not in excluded:
             # ADR 0002 (#274): the issue's author vendor is a preference, never a hard exclusion.
             excluded.add(avoid_author)
@@ -566,6 +587,8 @@ def pick(state, pool, role, candidates, current="", pr="", exclude=(), by="pool"
             details = "".join(f"; {v}: {why}" for v, why in blocked.items())
             return {"vendor": "", "reason": f"no vendor can run now{details}",
                     "blocked": blocked, "lends_slot": bool(slot_blockers)}, 75
+        if role in ("reviser", "spec_reviewer"):
+            ready = [vendor for vendor in ready if vendor not in fallbacks] or ready
         chosen, summary = _quota_pick(state, ready, now, current, prefer)
         if not chosen:
             return {"vendor": "", "reason": f"quota limits: {summary}",

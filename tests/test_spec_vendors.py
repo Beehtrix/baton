@@ -81,18 +81,15 @@ def test_the_spec_policy_comes_from_the_adapter_constant_not_the_vendor_name(loo
     from baton import agents
     s = spec.Spec(loop.env, spec.telemetry.from_env(loop.env, issue=N), N)
     stub = agents.ADAPTERS["stub"]
-    assert s.followup(2, "stub", "stub") is True and not s.unverified("stub", "stub", "m", "m")
+    assert s.followup(2, "stub", "stub") is True
     monkeypatch.setattr(stub, "SPEC_SAME_VENDOR", "known-distinct-model", raising=False)
     assert s.followup(2, "stub", "stub") is False
-    assert s.unverified("stub", "stub", "m", "m") and s.unverified("stub", "stub", "", "m")
-    assert not s.unverified("stub", "stub", "n", "m")
     assert "stub/n after stub/m" in s.mode_note("Review", "stub", "stub", "n", "m")
     monkeypatch.setattr(stub, "SPEC_SAME_VENDOR", "alternating-phase", raising=False)
     assert s.reviser_followup(1, "stub", "stub") is True
     assert s.mode_note("Revision", "stub", "stub", "", "").startswith(
-        "Revision mode: same-vendor-different-model (stub")
-    assert s.unverified("stub", "stub", "same", "same") is True
-    assert s.unverified("stub", "stub", "other", "same") is False
+        "Revision mode: same-model-fresh-context (stub")
+
 
 
 def test_stub_end_line_model_reads_the_logged_model_field():
@@ -478,14 +475,15 @@ def test_a_last_resort_review_interrupted_by_a_short_block_resumes_on_it(advised
     spec_handoffs(None)
 
 
-def test_a_saved_retry_with_an_unknown_revision_model_is_deferred(advised, spec_handoffs):
+def test_a_saved_retry_with_an_unknown_revision_model_runs_in_fresh_context(advised, spec_handoffs):
     retry = SavedRetry(advised, reply_model="")
     retry.block("codex")
-    advised.script = [retry.worker(FAILED)]
+    advised.script = [retry.worker(FAILED), retry.worker()]
     advised.advice = [other_vendor()]
-    with pytest.raises(Deferred, match="no vendor can run now"):
-        retry.review()
-    assert retry.ran() == ["grok"] and not advised.gh.posted("<!-- baton-spec-review round=2")
+    assert retry.review() == "changes"
+    [comment] = advised.gh.posted("<!-- baton-spec-review round=2 by=claude -->")
+    assert "same-model-fresh-context" in comment
+    assert retry.ran() == ["grok", "claude"]
     spec_handoffs(None)
 
 
@@ -563,7 +561,7 @@ def test_a_saved_other_vendor_revision_runs_on_the_last_resort(advised, spec_han
 # --- extra vendors may revise (#324) ------------------------------------------------------------
 
 def install_agy_reviser(loop, monkeypatch, *, spec_alias="agy_dev"):
-    """Load a config where agy (extra) holds reviser; keep the loop's paths and clone."""
+    """Configure agy as a reviser and block Claude and Codex in the fixture."""
     from dataclasses import replace
     from baton.config import load
     from conftest import full_text
@@ -582,13 +580,13 @@ def install_agy_reviser(loop, monkeypatch, *, spec_alias="agy_dev"):
     monkeypatch.setattr(session, "resolve", resolve_session)
     monkeypatch.setattr(session, "_active", ContextVar("test_session", default=sess))
     loop.gh.labels = {"needs-triage", "agent-wip"}
+    for vendor in ("claude", "codex"):
+        Path(sess.config.paths.state, f"{vendor}-cooldown-until").write_text(str(int(time.time()) + 86400))
     return sess
 
 
 def test_claude_reviewed_revision_goes_to_agy_when_pool_is_blocked(loop, monkeypatch):
     sess = install_agy_reviser(loop, monkeypatch)
-    for vendor in ("claude", "codex"):
-        Path(sess.config.paths.state, f"{vendor}-cooldown-until").write_text(str(int(time.time()) + 86400))
     loop.gh.comments = [{"author": {"login": "owner"},
                          "body": "<!-- baton-spec-review round=1 by=claude -->\nx"}]
     context = Path(loop.env["CTX"], "issue.md")
@@ -608,56 +606,27 @@ def test_claude_reviewed_revision_goes_to_agy_when_pool_is_blocked(loop, monkeyp
     assert loop.gh.adr_pr == "77" and "ADR revisions: #77" in reply
 
 
-def test_agy_revises_its_own_review_only_with_a_distinct_spec_model(loop, monkeypatch):
-    sess = install_agy_reviser(loop, monkeypatch, spec_alias="agy_dev")
-    for vendor in ("claude", "codex"):
-        Path(sess.config.paths.state, f"{vendor}-cooldown-until").write_text(str(int(time.time()) + 86400))
+@pytest.mark.parametrize("alias,previous,reported,mode", [
+    ("agy_dev", "gemini-3.8-flash-high", "gemini-4-neon-medium", "same-vendor-different-model"),
+    ("agy_review", "gemini-3.8-flash-high", "gemini-3.8-flash-high", "same-model-fresh-context"),
+    ("agy_review", "", "gemini-3.8-flash-high", "same-model-fresh-context"),
+])
+def test_agy_revises_its_own_review_and_records_the_actual_fallback(loop, monkeypatch, alias, previous, reported, mode):
+    sess = install_agy_reviser(loop, monkeypatch, spec_alias=alias)
     loop.gh.comments = [{"author": {"login": "owner"},
                          "body": "<!-- baton-spec-review round=1 by=agy -->\nx"}]
-    Path(loop.env["LOGS"], "runner.log").write_text(
-        f"2026-10-27 10:00:00 [owner/app] end issue-{N}-spec-1 rc=0 SPEC: changes model=gemini-3.8-flash-high\n")
+    if previous:
+        Path(loop.env["LOGS"], "runner.log").write_text(
+            f"2026-10-27 10:00:00 [owner/app] end issue-{N}-spec-1 rc=0 SPEC: changes model={previous}\n")
     context = Path(loop.env["CTX"], "issue.md")
     context.write_text("issue")
-    loop.script = [reviser(body="Goal\nNew step\n", model="gemini-4-neon-medium")]
+    loop.script = [reviser(model=reported)]
     s = spec.Spec(sess, spec.telemetry.from_env(sess, issue=N), N)
     assert s.worktree()
     assert s.revise_round(1, context, s.issue_payload()) == "revised"
     assert [r["vendor"] for r in loop.runs] == ["agy"]
-    reply, = loop.gh.posted("<!-- baton-spec-reply round=1 by=agy -->")
-    assert "same-vendor-different-model (agy/gemini-4-neon-medium after agy/gemini-3.8-flash-high)" in reply
-
-
-def test_agy_is_not_chosen_to_revise_its_own_review_on_an_equal_model(loop, monkeypatch):
-    sess = install_agy_reviser(loop, monkeypatch, spec_alias="agy_review")
-    for vendor in ("claude", "codex"):
-        Path(sess.config.paths.state, f"{vendor}-cooldown-until").write_text(str(int(time.time()) + 86400))
-    loop.gh.comments = [{"author": {"login": "owner"},
-                         "body": "<!-- baton-spec-review round=1 by=agy -->\nx"}]
-    Path(loop.env["LOGS"], "runner.log").write_text(
-        f"2026-10-27 10:00:00 [owner/app] end issue-{N}-spec-1 rc=0 SPEC: changes model=gemini-3.8-flash-high\n")
-    context = Path(loop.env["CTX"], "issue.md")
-    context.write_text("issue")
-    s = spec.Spec(sess, spec.telemetry.from_env(sess, issue=N), N)
-    assert s.worktree()
-    with pytest.raises(Deferred):
-        s.revise_round(1, context, s.issue_payload())
-    assert not loop.runs
-
-
-def test_agy_is_not_chosen_to_revise_its_own_review_with_an_unknown_model(loop, monkeypatch):
-    sess = install_agy_reviser(loop, monkeypatch, spec_alias="agy_dev")
-    for vendor in ("claude", "codex"):
-        Path(sess.config.paths.state, f"{vendor}-cooldown-until").write_text(str(int(time.time()) + 86400))
-    loop.gh.comments = [{"author": {"login": "owner"},
-                         "body": "<!-- baton-spec-review round=1 by=agy -->\nx"}]
-    # No runner.log model evidence: other_model is empty / unknown.
-    context = Path(loop.env["CTX"], "issue.md")
-    context.write_text("issue")
-    s = spec.Spec(sess, spec.telemetry.from_env(sess, issue=N), N)
-    assert s.worktree()
-    with pytest.raises(Deferred):
-        s.revise_round(1, context, s.issue_payload())
-    assert not loop.runs
+    [reply] = loop.gh.posted("<!-- baton-spec-reply round=1 by=agy -->")
+    assert f"{mode} (agy/{reported} after agy/{previous or 'unknown'})" in reply
 
 
 def test_an_extra_vendor_without_reviser_is_never_picked_to_revise(loop, monkeypatch):
@@ -668,8 +637,6 @@ def test_an_extra_vendor_without_reviser_is_never_picked_to_revise(loop, monkeyp
                     for v in sess.config.vendors)
     sess = replace(sess, config=replace(sess.config, vendors=vendors))
     monkeypatch.setattr(session, "_active", ContextVar("test_session", default=sess))
-    for vendor in ("claude", "codex"):
-        Path(sess.config.paths.state, f"{vendor}-cooldown-until").write_text(str(int(time.time()) + 86400))
     loop.gh.comments = [{"author": {"login": "owner"},
                          "body": "<!-- baton-spec-review round=1 by=claude -->\nx"}]
     context = Path(loop.env["CTX"], "issue.md")
@@ -684,8 +651,6 @@ def test_an_extra_vendor_without_reviser_is_never_picked_to_revise(loop, monkeyp
 def test_revision_retry_offers_agy(loop, monkeypatch):
     from baton import recovery
     sess = install_agy_reviser(loop, monkeypatch)
-    for vendor in ("claude", "codex"):
-        Path(sess.config.paths.state, f"{vendor}-cooldown-until").write_text(str(int(time.time()) + 86400))
     s = spec.Spec(sess, spec.telemetry.from_env(sess, issue=N), N)
     picker = s.retry_picker("reviser", "gemini-3.8-flash-high", False)
     assert "agy" in picker["candidates"]

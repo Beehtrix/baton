@@ -32,6 +32,7 @@ class Runtime:
     no_new_issue: bool = False   # serve child: --no-new-issue
     resume_rank: int | None = None   # serve child: --resume-rank R, the worst rank it resumes
     spec_followup: bool = False
+    spec_previous_model: str | None = None   # the recorded model for a same-vendor spec round
     review_followup: bool = False
     review_model: str = ""       # a same-vendor review's model, over its route's
     fix_followup: bool = False

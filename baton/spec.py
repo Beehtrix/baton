@@ -612,8 +612,8 @@ class Spec:
         return preferred
 
     def agent(self, vendor, role, prompt, tag, settings, output="", followup=False, round_s="",
-              *, continues_step=False, attempt_spent=False):
-        env = self.env.with_runtime(spec_followup=followup)
+              *, continues_step=False, attempt_spent=False, previous_model=None):
+        env = self.env.with_runtime(spec_followup=followup, spec_previous_model=previous_model)
         saved_role = {"spec_review": "spec_reviewer", "spec": "reviser"}.get(role)
         # A saved grant is consumed before the step runs; a short block settles it (recovery.dispatching).
         with recovery.dispatching(self.env, self.issue, self.issue, lambda: self.retry_binding(round_s),
@@ -1557,19 +1557,12 @@ class Spec:
                               self.base]).returncode == 0
 
     @staticmethod
-    def unverified(vendor, last_vendor, model, other_model):
-        """A same-vendor run must be on a model the adapter's evidence shows to differ from the
-        other phase's, for a "known-distinct-model" or "alternating-phase" vendor."""
-        return (vendor == last_vendor and bool(vendors.spec_same_vendor(vendor))
-                and not vendors.models_distinct(vendor, model, other_model))
-
-    @staticmethod
     def mode_note(label, vendor, last_vendor, model, other_model, *, author_vendor="", author_model=""):
-        policy = vendors.spec_same_vendor(vendor) if vendor == last_vendor else ""
-        if policy == "alternating-phase":
-            return f"{label} mode: same-vendor-different-model ({vendor} after {vendor}).\n\n"
-        if policy == "known-distinct-model":
-            return f"{label} mode: same-vendor-different-model ({vendor}/{model} after {vendor}/{other_model}).\n\n"
+        if vendor == last_vendor:
+            mode = vendors.spec_fallback_mode(vendor, model, other_model)
+            if vendors.spec_same_vendor(vendor) == "alternating-phase":
+                return f"{label} mode: {mode} ({vendor} after {vendor}).\n\n"
+            return f"{label} mode: {mode} ({vendor}/{model or 'unknown'} after {vendor}/{other_model or 'unknown'}).\n\n"
         if author_vendor and vendor == author_vendor:
             if model and author_model and vendors.models_distinct(vendor, model, author_model):
                 return f"{label} mode: same-vendor-different-model ({vendor}/{model} after author {vendor}/{author_model}).\n\n"
@@ -1869,12 +1862,9 @@ class Spec:
             # The diff is data, so no later placeholder may be filled inside it.
             pairs["ADR_NOTE"] = adr_note
             out = self.agent(reviewer, "spec_review", self.render(self.self_dir / "spec-review-prompt.md", **pairs),
-                             tag, "review-settings.json", followup=review_followup(reviewer), round_s=str(round))
+                             tag, "review-settings.json", followup=review_followup(reviewer), round_s=str(round),
+                             previous_model=other_model if reviewer == last_vendor else None)
             outcome, model = out["outcome"], out["model"] or ""
-            if self.unverified(reviewer, last_vendor, model, other_model):
-                self.handoff(f"{reviewer.capitalize()} spec reviewer model was not verified as different from the reviser model.",
-                             "spec_reviewer_model_unverified")
-                return "stop"
             mode_note = self.mode_note("Review", reviewer, last_vendor, model, other_model,
                                        author_vendor=avoid_author, author_model="" if stale else marker_model)
             reply = reply_text(out["reply"])
@@ -2931,8 +2921,9 @@ class Spec:
                 spent = True
             else:
                 spent = False
+            previous_model = other_model if reviser == last_vendor else None
             out = self.agent(reviser, "spec", prompt, tag, "spec-settings.json", out_base, followup=followup,
-                             round_s=str(round), attempt_spent=spent)
+                             round_s=str(round), attempt_spent=spent, previous_model=previous_model)
             denied = permission_denials(out.get("log", "")) if out["outcome"].startswith("RESULT: failed") else []
             # The dispatch denial retry is the step's one second attempt: no rerun after a launched one.
             if denied and not denied_spent and not out.get("denial_retried"):
@@ -2945,14 +2936,10 @@ class Spec:
                     Path(f"{out_base}{suffix}").unlink(missing_ok=True)
                 out = self.agent(reviser, "spec", prompt + denied_note(denied[0], discarded), f"{tag}-rerun",
                                  "spec-settings.json", out_base, followup=followup, round_s=str(round),
-                                 continues_step=True, attempt_spent=True)
+                                 continues_step=True, attempt_spent=True, previous_model=previous_model)
                 denied = permission_denials(out.get("log", "")) if out["outcome"].startswith("RESULT: failed") else []
             self.settle_answer_intent()
             outcome, model = out["outcome"], out["model"] or ""
-            if self.unverified(reviser, last_vendor, model, other_model):
-                self.handoff(f"{reviser.capitalize()} spec reviser model was not verified as different from the reviewer model.",
-                             "spec_reviser_model_unverified")
-                return "stop"
             mode_note = self.mode_note("Revision", reviser, last_vendor, model, other_model)
             comment, body = Path(f"{out_base}.comment"), Path(f"{out_base}.body")
             if git(wt, "status", "--porcelain"):

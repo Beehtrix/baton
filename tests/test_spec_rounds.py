@@ -6,18 +6,19 @@ Split from tests/test_spec.py (#897); the shared fixtures and helpers stay there
 import gzip
 import json
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 import time
 
 import pytest
 
 from conftest import runner_log_files
-from baton import runner_log as runner_logs, session, spec
+from baton import quota, runner_log as runner_logs, session, spec
 from baton.config import load
 from baton.common import Deferred
 from baton.dispatch import dispatch
 from baton.session import resolve as resolve_session
-from test_spec import CHANGES_REPLY, N, loop, refused, runner_log, spec_handoffs  # noqa: F401  (fixtures)
+from test_spec import ACCEPT, CHANGES_REPLY, N, loop, refused, runner_log, spec_handoffs  # noqa: F401  (fixtures)
 
 
 # --- later review rounds ------------------------------------------------------------------
@@ -51,13 +52,11 @@ def test_a_claude_revision_of_claudes_first_review_uses_the_other_model(loop):
     assert s.reviser_followup(2, "claude", "claude") is False   # that reviewer already ran the followup model
     assert s.reviser_followup(1, "claude", "codex") is False
     assert s.reviser_followup(1, "codex", "claude") is False
-    note = s.mode_note("Revision", "claude", "claude", "", "")
+    note = s.mode_note("Revision", "claude", "claude", "sonnet", "opus")
     assert note.startswith("Revision mode: same-vendor-different-model (claude")
 
 
 def live_spec(loop, monkeypatch, source):
-    from dataclasses import replace
-
     env = session.resolve(loop.env)
     path = Path(loop.env["CTX"], "routes.toml")
     path.write_text(source)
@@ -165,24 +164,20 @@ def test_claude_spec_revision_verifies_main_session_models(loop, monkeypatch, sp
             "windows": {"seven_day": {"used": 0.99 if scenario == "weekly quota" else 0.1, "resets_at": now + 302400,
                                       "observed_at": now},
                         "five_hour": {"used": 0.99, "resets_at": now + 3600, "observed_at": now}}}))
-    publish = scenario in ("distinct", "weekly quota")
-    if scenario in ("shared", "inherited", "short block", "unknown review", "five-hour quota"):
-        reason = "waiting for codex" if scenario in ("short block", "five-hour quota") else "no vendor can run now"
-        with pytest.raises(Deferred, match=reason):
+    if scenario in ("short block", "five-hour quota"):
+        with pytest.raises(Deferred, match="waiting for codex"):
             s.revise_round(round, path, s.issue_payload())
         assert calls == ["opus"]
-    else:
-        assert s.revise_round(round, path, s.issue_payload()) == ("revised" if publish else "stop")
-        assert calls == (["sonnet", "opus"] if round == 2 else ["opus", "sonnet"])
-    replies = loop.gh.posted("<!-- baton-spec-reply")
-    if publish:
-        assert "same-vendor-different-model" in replies[0]
-        assert loop.gh.content == "Goal\nRevised step\n"
-    else:
-        assert not replies
+        assert not loop.gh.posted("<!-- baton-spec-reply")
         assert loop.gh.body == "Goal\nOld step\n"
-    refused = scenario in ("fallback", "fallback snapshot", "unknown", "ambiguous")
-    spec_handoffs("spec_reviser_model_unverified" if refused else None)
+    else:
+        assert s.revise_round(round, path, s.issue_payload()) == "revised"
+        assert calls == (["sonnet", "opus"] if round == 2 else ["opus", "sonnet"])
+        [reply] = loop.gh.posted("<!-- baton-spec-reply")
+        degraded = ("fallback", "fallback snapshot", "unknown", "ambiguous", "unknown review")
+        assert ("same-model-fresh-context" if scenario in degraded else "same-vendor-different-model") in reply
+        assert loop.gh.content == "Goal\nRevised step\n"
+    spec_handoffs(None)
 
 
 def test_the_model_of_a_round_comes_from_its_retry_not_from_a_failed_first_run(loop):
@@ -383,18 +378,67 @@ def test_codex_spec_fallback_verifies_actual_model_at_cli(loop, monkeypatch, spe
 
     monkeypatch.setattr(codex_cli, "run_cli", cli)
     run = (lambda: s.revise_round(2, path, s.issue_payload())) if revision else (lambda: s.review_round(2, 6, path, s.issue_payload()))
-    if scenario in ("prior unknown", "prior identical", "short block"):
-        with pytest.raises(Deferred):
+    if scenario == "short block":
+        with pytest.raises(Deferred, match="waiting for claude"):
             run()
         assert not calls
     else:
-        assert run() == (("revised" if revision else "changes") if scenario == "different" else "stop")
-        assert calls == ([base, fallback] if scenario == "fallback identical" else [base])
+        assert run() == ("revised" if revision else "changes")
+        alternate = "gpt-6.2-astra" if revision else "gpt-6.2-sol"
+        expected = {"prior identical": [alternate], "fallback identical": [base, fallback]}
+        assert calls == expected.get(scenario, [base])
     posted = loop.gh.posted("<!-- baton-spec-reply" if revision else "<!-- baton-spec-review")
-    if scenario == "different":
-        assert f"same-vendor-different-model (codex/{base} after codex/{other})" in posted[0]
-    else:
+    if scenario == "short block":
         assert not posted
-    refused = scenario in ("reported unknown", "fallback identical")
-    unverified = "spec_reviser_model_unverified" if revision else "spec_reviewer_model_unverified"
-    spec_handoffs(unverified if refused else None)
+    else:
+        [comment] = posted
+        mode = ("same-model-fresh-context" if scenario in ("prior unknown", "reported unknown", "fallback identical")
+                else "same-vendor-different-model")
+        assert mode in comment
+    spec_handoffs(None)
+
+
+def test_only_one_codex_model_can_review_revise_and_review_again(loop, monkeypatch, tmp_path):
+    """#1120: same configured model and a long Claude access block, through the spec loop and CLI seam."""
+    from baton import codex_cli
+
+    s, _ = live_spec(loop, monkeypatch, session.resolve(loop.env).config.source.read_text())
+    cfg = s.env.config
+    model = cfg.models.route("spec", "codex").model
+    routes = tuple((name, vendor, replace(entry, model=model)
+                    if vendor == "codex" and name.split("_")[0] == "spec" else entry)
+                   for name, vendor, entry in cfg.models.routes)
+    providers = tuple(replace(vendor, fallback_models=()) if vendor.id == "codex" else vendor
+                      for vendor in cfg.vendors)
+    s.env.config = replace(cfg, models=replace(cfg.models, routes=routes), vendors=providers)
+
+    now = int(time.time())
+    quota.credential(cfg.paths.state, "claude", "auth_denied", now)
+    Path(cfg.paths.state, "grok-cooldown-until").write_text(str(now + 86400))
+    monkeypatch.setattr(codex_cli, "preflight", lambda *_: "")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    launches = []
+
+    def cli(args, log, minutes, child):
+        requested = args[args.index("-m") + 1]
+        assert "resume" not in args
+        launches.append(requested)
+        thread = f"thread-{len(launches)}"
+        log.write_text(json.dumps({"type": "thread.started", "thread_id": thread}) + "\n")
+        (sessions / f"rollout-test-{thread}.jsonl").write_text(json.dumps(
+            {"type": "turn_context", "payload": {"model": requested}}))
+        if len(launches) == 2:
+            work = next(s.wt.glob(".baton-codex-*"))
+            (work / f"spec-{N}-1.comment").write_text("Addressed the first review.")
+        reply = (CHANGES_REPLY, "SPEC: revised", ACCEPT["reply"])[len(launches) - 1]
+        Path(args[args.index("--output-last-message") + 1]).write_text(reply)
+        return 0
+
+    monkeypatch.setattr(codex_cli, "run_cli", cli)
+    assert s.loop() is True
+    assert launches == [model, model, model]
+    for marker in ("<!-- baton-spec-reply round=1 by=codex -->", "<!-- baton-verdict: accept by=codex -->"):
+        [comment] = loop.gh.posted(marker)
+        assert "same-model-fresh-context" in comment
