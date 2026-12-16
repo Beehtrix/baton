@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: proposed (amended by ADR-0057)
 ---
 
 # Model routes reference aliases, one table for every vendor

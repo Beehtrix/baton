@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted (amended by ADR-0057)
 ---
 
 # Same-vendor review waits out short quota blocks
