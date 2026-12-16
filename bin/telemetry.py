@@ -1189,16 +1189,17 @@ def live_sample(record, logs):
 
 
 def final_usage(record, logs):
-    """What a finished run is reconciled against: this invocation's own usage. A vendor with the live
-    hook and a stored log reads the complete log (the record's result is cumulative for a resumed
-    conversation); every other run, and a vendor whose result is this invocation's own and larger than
-    its stream (USAGE_FINAL_FROM_RESULT) once the record has token fields, uses the validated fields
-    usage() wrote to the record."""
+    """Reconcile against this invocation's usage. Prefer the result for adapters that declare it
+    authoritative. Otherwise use the log, whose increments exclude earlier invocations, and fall
+    back to the record's validated fields when the log has no sample."""
     adapter = agents.ADAPTERS.get(record['agent'])
     own = {f: record[f] for f in TOKEN_FIELDS if token_value(record.get(f))}
-    if getattr(adapter, 'usage_so_far', None) and record.get('log') \
-            and not (getattr(adapter, 'USAGE_FINAL_FROM_RESULT', False) and own):
-        return live_sample(record, logs)
+    if own and getattr(adapter, 'USAGE_FINAL_FROM_RESULT', False):
+        return own
+    if getattr(adapter, 'usage_so_far', None) and record.get('log'):
+        sample = live_sample(record, logs)
+        if sample is not None:
+            return sample
     return own
 
 

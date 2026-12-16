@@ -3,17 +3,17 @@ credentials are invalid. Codex writes artifacts into a scratch directory inside 
 worktree; only the runner copies them out (markers stripped) to the path the caller
 named, so only the runner publishes artifacts and markers."""
 import glob
-import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .common import (MODEL_CODE, Run, analyst_rows, analyst_tool_use, child_env, events, git,
-                     TOO_LARGE_VERDICT, defang_markers, has_result_line, last_line, read, resumable,
+                     TOO_LARGE_VERDICT, defang_markers, has_result_line, last_line, log_objects, read, resumable,
                      run_cli)
 
 ID = "codex"
@@ -242,8 +242,7 @@ def model(text):
     """"model=M effort=E" as the session rollout recorded them (without -m, Codex picks
     its default model, which a CLI upgrade can change)."""
     if thread := thread_id(text):
-        sessions = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-        for rollout in sessions.rglob(f"rollout-*-{thread}.jsonl"):
+        for rollout in rollouts(thread):
             for _, obj in events(read(rollout)):
                 if isinstance(obj, dict) and obj.get("type") == "turn_context":
                     p = obj.get("payload") or {}
@@ -390,26 +389,86 @@ def reconnect_row(row):
     return False
 
 
-def codex_model(thread, codex_home=None):
-    if not re.fullmatch(r"[A-Za-z0-9-]{1,80}", thread):
-        return None
+def rollouts(thread, codex_home=None, day=None):
+    """The session rollouts of THREAD under CODEX_HOME (the one place that finds them): all of them,
+    or only those in DAY's date directory. Nothing for an id that is not a plain thread id."""
+    if not isinstance(thread, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", thread):
+        return iter(())
     sessions = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-    for rollout in sessions.rglob(f"rollout-*-{thread}.jsonl"):
-        with rollout.open() as stream:
-            for line in stream:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict) and row.get("type") == "turn_context":
-                    return (row.get("payload") or {}).get("model")
+    pattern = f"rollout-*-{thread}.jsonl"
+    return sessions.glob(f"{day:%Y/%m/%d}/{pattern}") if day else sessions.rglob(pattern)
+
+
+def codex_model(thread, codex_home=None):
+    for rollout in rollouts(thread, codex_home):
+        for row in log_objects(rollout):
+            if row.get("type") == "turn_context":
+                return (row.get("payload") or {}).get("model")
     return None
+
+
+def _rollout(thread, started):
+    """The session rollout of THREAD: its date directories from the day before STARTED through today
+    first, then every directory (a resumed run's rollout stays under the conversation's first day)."""
+    day = datetime.fromtimestamp(started).date() - timedelta(days=1)
+    while day <= datetime.now().date():
+        found = next(rollouts(thread, day=day), None)
+        if found:
+            return found
+        day += timedelta(days=1)
+    return next(rollouts(thread), None)
+
+
+def _token_totals(rollout, started):
+    """(latest, base): the last cumulative `total_token_usage` in ROLLOUT, and the last one logged
+    before STARTED (None when there is none). Both None when nothing was logged at or after STARTED."""
+    latest = base = None
+    for row in log_objects(rollout):
+        payload = row.get("payload")
+        info = payload.get("info") if isinstance(payload, dict) and payload.get("type") == "token_count" else None
+        total = info.get("total_token_usage") if isinstance(info, dict) else None
+        if not isinstance(total, dict):
+            continue
+        try:
+            at = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            at = started
+        if at < started:
+            base = total
+        else:
+            latest = total
+    return (latest, base) if latest else (None, None)
+
+
+def usage_so_far(log, run):
+    """This invocation's cumulative usage in baton's field names, from the `token_count` events of the
+    thread's rollout (the run log reports usage only at `turn.completed`): the rollout's last total minus
+    the last total logged before the run started. Cache is split out of input as `usage()` does for
+    the record. None when the thread, the rollout or a total at or after the start is missing."""
+    try:
+        thread = thread_id(read(log))
+        rollout = _rollout(thread, run["started"]) if thread else None
+        latest, base = _token_totals(rollout, run["started"]) if rollout else (None, None)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not latest:
+        return None
+    used = {}
+    for field, source in USAGE_FIELDS.items():
+        now, before = latest.get(source), (base or {}).get(source, 0)
+        if all(type(v) is int and 0 <= v <= 10**12 for v in (now, before)) and now >= before:
+            used[field] = now - before
+    if "input_tokens" in used and "cache_read_tokens" in used and used["cache_read_tokens"] <= used["input_tokens"]:
+        used["input_tokens"] -= used["cache_read_tokens"]
+    else:
+        used.pop("input_tokens", None)
+    return used or None
 
 
 def log_model(row, codex_home=None):
     """(done, model) for one log row; done stops the scan."""
     if row.get("type") == "thread.started" and row.get("thread_id"):
-        return True, codex_model(str(row["thread_id"]), codex_home)
+        return True, codex_model(row["thread_id"], codex_home)
     return False, None
 
 
