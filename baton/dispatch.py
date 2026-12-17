@@ -395,6 +395,10 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
                 dirtied = True
                 ran.status, ran.rc, ran.reply, ran.outcome = "failure", ran.rc or 1, "", text
                 ran.denial, ran.cooldown_until = None, None
+        dev_denied = role == "dev" and bool(ran.denial)
+        if dev_denied:
+            # The dev worker hands blocked runs to the owner with their edits intact.
+            ran.status, ran.discard = "failure", False
         if ran.status == "busy":
             ran.cooldown_until = int(time.time()) + env.config.models.busy_minutes * 60
         if ran.killed:
@@ -405,7 +409,7 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
         # a limit of the runner's (timeout, Claude's budget) or by tampering (#435).
         interrupted = (recover_interrupt and ran.status == "failure" and ran.launched and ran.no_result_line
                        and not ran.killed and not dirtied
-                       and not tampered and not ran.outcome.startswith("RESULT: failed budget $"))
+                       and not tampered and not dev_denied and not ran.outcome.startswith("RESULT: failed budget $"))
         if interrupted:
             notify.log(f"{tag}: {vendor} run interrupted: ended without a result line (log {run_log})")
         # A read-only run is settled by the comparison above: an unchanged one keeps its worktree as it is.
@@ -421,6 +425,8 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
         rc, outcome, defer = settle.settle(state, vendor, ran.status, ran.rc, str(run_log), tag,
                                            "" if ran.cooldown_until is None else str(ran.cooldown_until),
                                            ran.outcome, credential=True)
+        if dev_denied:
+            outcome = "RESULT: blocked tool permission denied. Worktree preserved."
         # Account denials use the existing auth status on the telemetry wire.
         hooks.end(run, "auth" if ran.status == "auth_denied" else ran.status, str(run_log))
         out = result(rc, ran.status, outcome, ran.reply, ran.model, defer, str(run_log), interrupted)
@@ -440,7 +446,7 @@ def _dispatch(vendor, role, prompt, tag, cwd, settings, output, env, hooks, *, c
     # Nor for an interrupted run, a recovery dispatch, or a step whose second attempt is spent: the
     # recovery and the denial retry share one same-vendor second attempt (#435).
     if (ran is None or tampered or ran.denial is None or first["interrupted"] or recovery
-            or attempt_spent):
+            or attempt_spent or role == "dev"):
         return first
     # A denial-ended run: one same-vendor retry inside this run (#315).
     quotes = denial_quotes(ran.denial)

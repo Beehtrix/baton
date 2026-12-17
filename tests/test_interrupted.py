@@ -175,7 +175,7 @@ def test_timeout_vendor_launch_failure_does_not_spend_an_attempt(runner, monkeyp
 
         original = claude_cli.run
         monkeypatch.setattr(claude_cli, "run", run_with_denial_first)
-    out = dev(runner, recover_interrupt=True)
+    out = runner.run(vendor="claude", role="fix", recover_interrupt=True)
     assert (out["status"], flags(out)) == ("failure", (False, False))
 
 
@@ -190,7 +190,7 @@ def test_a_denial_retry_that_stops_at_the_preflight_is_not_reported_as_retried(r
     fake = install(monkeypatch, "claude", [with_result("RESULT: failed x", denial=["rm x"])])
     answers = iter([None, None, "RESULT: failed claude is logged out"])
     monkeypatch.setattr(agents, "preflight", lambda *_: next(answers))
-    out = dev(runner)
+    out = runner.run(vendor="claude", role="fix")
     assert (out["status"], flags(out), len(fake.requests)) == ("auth", (False, False), 1)
 
 
@@ -198,34 +198,34 @@ def test_a_denial_retry_whose_cli_cannot_start_is_not_reported_as_retried(runner
     log = f"{common.CANNOT_START} claude: No such file or directory\n"
     fake = install(monkeypatch, "claude", [with_result("RESULT: failed x", denial=["rm x"]),
                                            (common.Run(127, "RESULT: failed rc=127", ""), log)])
-    out = dev(runner)
+    out = runner.run(vendor="claude", role="fix")
     assert (out["denial_retried"], len(fake.requests)) == (False, 2)
 
 
 def test_an_interrupted_run_with_denial_metadata_gets_no_denial_retry(runner, monkeypatch):
     fake = install(monkeypatch, "claude", [cut_off(no_result_line=True, denial=["rm -rf x"]),
                                            with_result()])
-    out = dev(runner, recover_interrupt=True)
+    out = runner.run(vendor="claude", role="fix", recover_interrupt=True)
     assert (out["interrupted"], out["denial_retried"], len(fake.requests)) == (True, False, 1)
 
 
 def test_a_denial_retry_is_reported_and_an_interrupted_retry_is_flagged(runner, monkeypatch):
     fake = install(monkeypatch, "claude", [with_result("RESULT: ready", denial=["rm x"]),
                                            cut_off(no_result_line=True)])
-    out = dev(runner, recover_interrupt=True)
+    out = runner.run(vendor="claude", role="fix", recover_interrupt=True)
     assert (out["denial_retried"], out["interrupted"], len(fake.requests)) == (True, True, 2)
 
 
 def test_a_denial_retry_still_runs_for_a_first_run_without_recovery(runner, monkeypatch):
     fake = install(monkeypatch, "claude", [with_result(denial=["x"]), with_result()])
-    out = dev(runner)
+    out = runner.run(vendor="claude", role="fix")
     assert (out["denial_retried"], len(fake.requests)) == (True, 2)
 
 
 @pytest.mark.parametrize("flags", [{"recovery": "resume"}, {"recovery": "redo"}, {"attempt_spent": True}])
 def test_a_second_attempt_gets_no_denial_retry(runner, monkeypatch, flags):
     fake = install(monkeypatch, "claude", [with_result(denial=["x"]), with_result()])
-    out = dev(runner, recover_interrupt=True, **flags)
+    out = runner.run(vendor="claude", role="fix", recover_interrupt=True, **flags)
     assert (out["denial_retried"], len(fake.requests)) == (False, 1)
 
 
@@ -252,7 +252,7 @@ def test_a_first_busy_run_still_falls_back(runner, monkeypatch):
 def test_the_denial_retry_of_a_recovering_request_carries_no_fallback(runner, monkeypatch):
     fake = install(monkeypatch, "codex", [with_result("RESULT: failed x", denial=["d"]), busy_run()],
                    fallback="gpt-fallback", busy_rerun=True)
-    out = runner.run(vendor="codex", role="dev", recover_interrupt=True)
+    out = runner.run(vendor="codex", role="fix", recover_interrupt=True)
     assert (out["denial_retried"], out["rc"], len(fake.requests)) == (True, 75, 2)
     assert fake.requests[1].fallback_models == ""
 

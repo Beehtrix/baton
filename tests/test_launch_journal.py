@@ -160,15 +160,20 @@ def test_a_stop_after_an_unavailable_resume_returns_and_before_the_discard_hands
     next_tick_hands_off(prod, monkeypatch, seen, role="resume", tag="issue-300-dev-resume")
 
 
-def test_a_stop_inside_a_denial_retry_hands_off_and_launches_nothing_more(prod, monkeypatch):
+def test_a_dev_tool_denial_closes_the_launch_without_a_second_worker(prod, monkeypatch):
     seen = _watch_handoffs(monkeypatch)
-    inner, calls = instrument(monkeypatch, denial=(1,), kill=(2,))
-    prod.script = [implements(commit=False), implements(commit=False)]   # the denial retry is a second CLI
-    go_killed(prod)
-    assert len(calls) == 2
-    monkeypatch.setattr(agents, "run", inner)
-    next_tick_hands_off(prod, monkeypatch, seen, role="first", tag="issue-300-dev")
-    assert len(prod.runs) == 2
+    _, calls = instrument(monkeypatch, denial=(1,))
+
+    def denied(cwd, output):
+        Path(cwd, "unfinished.txt").write_text("work in progress")
+        return {**DONE, "status": "failure", "rc": 1, "outcome": "RESULT: failed tool call denied"}
+
+    prod.script = [denied]
+    _, rc = prod.go()
+    assert rc == 80 and _reasons(seen) == ["dev_blocked"]
+    assert len(calls) == len(prod.runs) == 1
+    assert not record_path(prod).exists()
+    assert (Path(prod.runs[0]["cwd"]) / "unfinished.txt").read_text() == "work in progress"
 
 
 def test_an_unavailable_resume_keeps_its_launch_open_until_the_discard_takes_over(prod, monkeypatch):

@@ -383,7 +383,6 @@ def test_label_conversion(label, model):
 
 
 @pytest.mark.parametrize("name,kwargs,why", [
-    ("denied", dict(stream=stream("", denied=[{"tool": "command(rm)"}])), "denied"),
     ("empty", dict(stream=stream("")), "empty"),
     ("no-evidence", dict(stream=stream(model="")), "no model"),
     ("non-gemini", dict(stream=stream(model="claude-opus-5-5-high")), "non-Gemini"),
@@ -629,7 +628,8 @@ def test_the_retry_time_limit_is_the_remaining_minutes(agy_runner, monkeypatch):
     assert second[second.index("--print-timeout") + 1] == "1140s"
 
 
-def test_a_denied_write_run_is_reset_and_outside_files_are_cleared_before_retry(agy_runner):
+@pytest.mark.parametrize("role", ["dev", "fix"])
+def test_denied_write_run_preserves_edits_only_for_dev(agy_runner, role):
     start = agy_runner.head()
     output = agy_runner.root / "out.md"
     shots = agy_runner.root / "shots"
@@ -643,15 +643,17 @@ def test_a_denied_write_run_is_reset_and_outside_files_are_cleared_before_retry(
              write_files=[str(output), new_shot, str(body)]),
         dict(stream=stream("done\nRESULT: ready")))
     out = dispatch.dispatch(
-        "agy", "dev", "p", "t", str(agy_runner.worktree),
+        "agy", role, "p", "t", str(agy_runner.worktree),
         env=agy_runner.env.with_runtime(shots_dir=str(shots), pr_body_file=str(body)),
         output=str(output))
-    assert out["status"] == "success"
-    assert agy_runner.head() == start or (agy_runner.worktree / "committed.txt").exists() is False
-    # First run's commit was reset before retry; retry wrote none.
-    assert agy_runner.head() == start
-    assert not (agy_runner.worktree / "committed.txt").exists()
-    assert not output.exists() and not body.exists() and not Path(new_shot).exists()
+    if role == "dev":
+        assert out["outcome"].startswith("RESULT: blocked tool permission denied")
+        assert agy_runner.calls() == ["agy"] and agy_runner.head() != start
+        assert output.exists() and body.exists() and Path(new_shot).exists()
+    else:
+        assert out["status"] == "success" and agy_runner.calls() == ["agy", "agy"]
+        assert agy_runner.head() == start and not (agy_runner.worktree / "committed.txt").exists()
+        assert not output.exists() and not body.exists() and not Path(new_shot).exists()
     assert keep.read_text() == "keep"
 
 
@@ -736,7 +738,7 @@ def test_a_rebase_left_by_a_denied_run_is_gone_before_the_retry_starts(agy_runne
     start = conflict_history(agy_runner, monkeypatch)
     agy_runner.plans(dict(stream=stream("", denied=[DENIED]), shell=["git rebase side"]),
                      dict(stream=stream("done\nRESULT: ready")))
-    out = agy_runner.run()
+    out = agy_runner.run("fix")
     assert out["status"] == "success"
     assert agy_runner.branches() == ["refs/heads/work", "refs/heads/work"]
     assert agy_runner.head() == start and state_paths(agy_runner.worktree) == []
@@ -747,7 +749,7 @@ def test_a_sequencer_alone_is_ambiguous_and_ends_in_restore_failed(agy_runner, m
     agy_runner.plans(dict(stream=stream("done\nRESULT: ready", denied=[DENIED]),
                           shell=['mkdir -p "$(git rev-parse --git-path sequencer)"']),
                      dict(stream=stream("done\nRESULT: ready")))
-    out = agy_runner.run(recover_interrupt=True)
+    out = agy_runner.run("fix", recover_interrupt=True)
     assert out["status"] == "restore_failed" and out["interrupted"] is False and "resume" not in out
     assert "ambiguous git state: sequencer without CHERRY_PICK_HEAD or REVERT_HEAD" in out["restore_check"]
     assert out["outcome"].startswith("RESULT: failed restore after a failed run: ")
@@ -760,7 +762,7 @@ def test_a_run_that_started_inside_a_merge_is_not_restored_and_not_retried(agy_r
     subprocess.run(["git", "-C", str(agy_runner.worktree), "merge", "side"], capture_output=True)
     assert state_paths(agy_runner.worktree) == ["MERGE_HEAD"]
     agy_runner.plan(stream=stream("", denied=[DENIED]))
-    out = agy_runner.run()
+    out = agy_runner.run("fix")
     assert out["status"] == "failure"
     assert agy_runner.calls() == ["agy"]
     assert state_paths(agy_runner.worktree) == ["MERGE_HEAD"]
@@ -839,7 +841,7 @@ def test_a_failed_operation_probe_after_the_run_stops_before_any_abort_or_reset(
                      dict(stream=stream("done\nRESULT: ready")))
     marks = after_controls(monkeypatch)
     seen = record_git(monkeypatch, marks, fail=lambda args: "--git-path" in args)
-    out = agy_runner.run()
+    out = agy_runner.run("fix")
     seen.live, ran = False, list(seen)
     assert out["status"] == "restore_failed" and "rev-parse" in out["restore_check"]
     assert any(later and "--git-path" in args for later, args in ran)   # the helper resolved the paths afresh
@@ -860,7 +862,7 @@ def test_an_unreadable_operation_marker_is_not_an_absent_one(agy_runner, monkeyp
             raise PermissionError(13, "Permission denied", str(path))
         return real(path, *args, **kwargs)
     monkeypatch.setattr(os, "lstat", lstat)
-    out = agy_runner.run()
+    out = agy_runner.run("fix")
     seen.live, ran = False, list(seen)
     assert out["status"] == "restore_failed" and "rebase-merge" in out["restore_check"]
     assert "Permission denied" in out["restore_check"]
@@ -1493,12 +1495,12 @@ def test_real_cli_nested_init_model_is_read():
     assert agy_cli.log_model({"event": "init", "init": {}}) == (True, None)
 
 
-def test_a_denied_agy_run_without_a_result_line_is_interrupted_and_not_retried(agy_runner):
+def test_a_dev_tool_denial_without_a_result_line_does_not_resume(agy_runner):
     agy_runner.plan(stream=stream("half way", denied=[{"tool": "read_file", "path": "/outside/x"}]),
                     dirty=True)
     out = agy_runner.run("dev", recover_interrupt=True)
-    assert (out["status"], out["interrupted"], out["denial_retried"]) == ("failure", True, False)
-    assert out["resume"]["session_id"] == "c1"
+    assert (out["status"], out["interrupted"], out["denial_retried"]) == ("failure", False, False)
+    assert out["outcome"].startswith("RESULT: blocked tool permission denied") and "resume" not in out
     assert (agy_runner.worktree / "stray.txt").exists()
     assert agy_runner.calls() == ["agy"]
 
@@ -1522,7 +1524,7 @@ def test_an_interrupted_agy_denial_retry_cannot_offer_a_resume(agy_runner):
     denied = [{"tool": "read_file", "path": "/outside/x"}]
     agy_runner.plans(dict(stream=stream(denied=denied), dirty=True),
                      dict(stream=stream("half way", conversation="c2", status="ERROR")))
-    out = agy_runner.run("dev", recover_interrupt=True)
+    out = agy_runner.run("fix", recover_interrupt=True)
     assert (out["status"], out["interrupted"], out["denial_retried"]) == ("failure", True, True)
     assert not out.get("resume")
     assert not (agy_runner.worktree / "stray.txt").exists()

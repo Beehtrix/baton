@@ -331,7 +331,7 @@ def run(req):
                                 model or (init.get("model") if not req.fallback else ""))
     denial = None
     if rc == 0 and outcome.startswith(("RESULT: blocked", "RESULT: failed")):
-        denial = form_denials(text, result) or None
+        denial = tool_denials(text, result, include_guard=req.role == "dev") or None
     return Run(rc, outcome or f"RESULT: failed rc={rc} (log {req.log})", final, used,
                f"{outcome or 'no result line'} {used} effort={req.effort or 'default'}", model=model,
                no_result_line=no_result, no_verdict=rc == 0 and not outcome, resume=resume_data, denial=denial,
@@ -347,20 +347,20 @@ def _result_text(content):
     return ""
 
 
-def form_denials(text, result):
-    """The denied commands of a run's result event that are not `baton guard:` denials. A guard
-    denial is final: the hook's reason comes back to the model as the tool_result of that call, so
-    each denial is matched to its tool_result by tool_use_id."""
+def tool_denials(text, result, *, include_guard=False):
+    """Denied commands from the CLI result. Only dev includes guard denials for human handoff.
+    Other roles match tool results by tool_use_id to exclude guards from the form retry."""
     denied = result.get("permission_denials")
     if not isinstance(denied, list):
         return []
     guarded = set()
-    for _, row in events(text):
-        content = (row.get("message") or {}).get("content") if isinstance(row, dict) and row.get("type") == "user" else None
-        for part in content if isinstance(content, list) else []:
-            if (isinstance(part, dict) and part.get("type") == "tool_result"
-                    and "baton guard:" in _result_text(part.get("content"))):
-                guarded.add(part.get("tool_use_id"))
+    if not include_guard:
+        for _, row in events(text):
+            content = (row.get("message") or {}).get("content") if isinstance(row, dict) and row.get("type") == "user" else None
+            for part in content if isinstance(content, list) else []:
+                if (isinstance(part, dict) and part.get("type") == "tool_result"
+                        and "baton guard:" in _result_text(part.get("content"))):
+                    guarded.add(part.get("tool_use_id"))
     return [(d.get("tool_input") or {}).get("command") or d.get("tool_name") or "?"
             for d in denied if isinstance(d, dict) and d.get("tool_use_id") not in guarded]
 

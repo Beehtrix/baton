@@ -1,5 +1,5 @@
 """#572: a Claude run that exits 0 ending `RESULT: blocked`/`failed` with non-guard permission denials
-gets the shared #315 denial retry. Driven through dispatch.dispatch with a fake `claude` CLI that
+hands dev runs off and gives other roles the shared #315 denial retry. Driven through dispatch.dispatch with a fake `claude` CLI that
 replays stream-json and records its prompts."""
 import json
 import sys
@@ -80,7 +80,7 @@ def run(runner, role="dev", **options):
 def test_a_blocked_run_with_a_form_denial_is_retried_once_with_the_shell_rules(runner, fake):
     wt = runner.worktree
     fake.plans(dict(stream=stream(BLOCKED, [FORM]), write=["stray.txt"]), dict(stream=stream(READY)))
-    out = run(runner)
+    out = run(runner, role="fix")
     prompts = fake.prompts()
     assert len(prompts) == 2 and out["outcome"] == "RESULT: ready"
     assert out["denial_retried"] is True and out["discarded"] is False
@@ -96,22 +96,26 @@ def test_the_first_result_of_a_discarded_run_that_cannot_retry_reports_discarded
     wt = runner.worktree
     fake.plans(dict(stream=stream(BLOCKED, [FORM]), write=["stray.txt"]))
     monkeypatch.setattr(dispatch, "DENIAL_RETRY_FLOOR_MINUTES", 10**6)   # no time left for a retry
-    out = run(runner)
+    out = run(runner, role="fix")
     assert len(fake.prompts()) == 1 and out["denial_retried"] is False and out["discarded"] is True
     assert not (wt / "stray.txt").exists()
 
 
-def test_guard_only_denials_hand_off_without_a_retry(runner, fake):
-    fake.plans(dict(stream=stream(BLOCKED, [GUARD], guarded={"t2"}), write=["stray.txt"]))
-    out = run(runner)
-    assert len(fake.prompts()) == 1 and out["denial_retried"] is False and out["discarded"] is False
-    assert out["outcome"].startswith("RESULT: blocked")
-    assert (runner.worktree / "stray.txt").exists()
+@pytest.mark.parametrize("outcome", [BLOCKED, "RESULT: failed Bash denied"])
+@pytest.mark.parametrize("guarded", [False, True])
+def test_dev_tool_denials_keep_worktree_edits(runner, fake, outcome, guarded):
+    denials = stream(outcome, [GUARD], guarded={"t2"}) if guarded else stream(outcome, [FORM])
+    fake.plans(dict(stream=denials, write=["stray.txt"]))
+    out = run(runner, recover_interrupt=True)
+    assert len(fake.prompts()) == 1 and not out["denial_retried"] and not out["discarded"]
+    assert not out["interrupted"] and "resume" not in out
+    assert out["outcome"] == "RESULT: blocked tool permission denied. Worktree preserved."
+    assert (runner.worktree / "stray.txt").read_text() == "from the first run\n"
 
 
 def test_mixed_denials_retry_and_quote_only_the_form_denial(runner, fake):
     fake.plans(dict(stream=stream(BLOCKED, [GUARD, FORM], guarded={"t2"})), dict(stream=stream(READY)))
-    out = run(runner)
+    out = run(runner, role="fix")
     prompts = fake.prompts()
     assert len(prompts) == 2 and out["denial_retried"] is True
     assert "cd /w && cat x" in prompts[1] and "gh pr merge 9" not in prompts[1]
@@ -134,7 +138,7 @@ def test_a_failed_exit_sets_no_denial(runner, fake):
 def test_a_retry_that_is_blocked_again_has_no_third_attempt(runner, fake):
     fake.plans(dict(stream=stream(BLOCKED, [FORM])), dict(stream=stream(BLOCKED, [FORM])),
                dict(stream=stream(READY)))
-    out = run(runner)
+    out = run(runner, role="fix")
     assert len(fake.prompts()) == 2 and out["denial_retried"] is True
     assert out["outcome"].startswith("RESULT: blocked")
 
@@ -157,13 +161,13 @@ def test_a_readonly_role_that_changed_the_worktree_is_not_retried(runner, fake):
 
 def test_a_run_of_a_spent_step_gets_no_retry(runner, fake):
     fake.plans(dict(stream=stream(BLOCKED, [FORM])))
-    out = run(runner, attempt_spent=True)
+    out = run(runner, role="fix", attempt_spent=True)
     assert len(fake.prompts()) == 1 and out["denial_retried"] is False
 
 
 def test_the_adapter_names_the_form_denials_and_discards_a_writable_run():
     text = stream(BLOCKED, [GUARD, FORM], guarded={"t2"})
-    assert claude_cli.form_denials(text, last_result(text)) == ["cd /w && cat x"]
+    assert claude_cli.tool_denials(text, last_result(text)) == ["cd /w && cat x"]
 
 
 def test_the_retry_note_holds_the_shell_rules_and_no_placeholder():
