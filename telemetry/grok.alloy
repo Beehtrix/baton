@@ -1,0 +1,110 @@
+// Grok native token metrics only. The CLI exports no logs or traces.
+// Identity is a per-producer key inside cumulativetodelta and is removed before the
+// combined counter is built, so independent cumulatives are never summed by dropping it.
+declare "baton_grok_ingest" {
+	argument "listen_address" { }
+	// host.name on every record; one value per collector.
+	argument "host_name" { }
+
+	argument "metrics_output" { }
+
+	otelcol.receiver.otlp "grok" {
+		http {
+			endpoint = argument.listen_address.value
+		}
+
+		output {
+			metrics = [otelcol.processor.filter.metrics.input]
+		}
+	}
+
+	// Drop every other series, and any token point whose kind, temporality, labels or
+	// producer identity would make the combined counter wrong.
+	otelcol.processor.filter "metrics" {
+		error_mode = "propagate"
+
+		metrics {
+			metric    = [`not IsMatch(name, "^grok_code[.]token[.]usage$")`]
+			datapoint = [
+				`metric.type != METRIC_DATA_TYPE_SUM`,
+				`metric.is_monotonic != true`,
+				`metric.aggregation_temporality != AGGREGATION_TEMPORALITY_DELTA and metric.aggregation_temporality != AGGREGATION_TEMPORALITY_CUMULATIVE`,
+				`attributes["type"] == nil or not (IsString(attributes["type"]) and IsMatch(attributes["type"], "^(input|output|cache_read|reasoning|cache_creation)$"))`,
+				`attributes["model"] == nil or not (IsString(attributes["model"]) and IsMatch(attributes["model"], "^grok(-[A-Za-z0-9.]{1,32}){1,4}$"))`,
+				`metric.aggregation_temporality == AGGREGATION_TEMPORALITY_CUMULATIVE and (attributes["session.id"] == nil or not (IsString(attributes["session.id"]))) and (resource.attributes["service.instance.id"] == nil or not (IsString(resource.attributes["service.instance.id"])))`,
+			]
+		}
+
+		output {
+			metrics = [otelcol.processor.cumulativetodelta.grok.input]
+		}
+	}
+
+	// Cumulative points become per-producer increments while session.id or
+	// service.instance.id is still present. Delta points pass through once.
+	// max_staleness expires idle producers; there is no stream cap on this processor.
+	// initial_value auto: a counter whose start time is after this process publishes its
+	// first value, and one that predates the process is only a baseline (collector restart).
+	otelcol.processor.cumulativetodelta "grok" {
+		max_staleness = "1h"
+		initial_value = "auto"
+
+		output {
+			metrics = [otelcol.processor.transform.metrics.input]
+		}
+	}
+
+	otelcol.processor.transform "metrics" {
+		error_mode = "propagate"
+
+		metric_statements {
+			context    = "resource"
+			statements = [
+				`keep_keys(attributes, [])`,
+				`set(attributes["service.name"], "grok-cli")`,
+				`set(attributes["host.name"], "` + argument.host_name.value + `")`,
+				`set(attributes["agent"], "grok")`,
+			]
+		}
+
+		metric_statements {
+			context    = "scope"
+			statements = [
+				`keep_keys(attributes, [])`,
+				`set(name, "baton.grok.metadata")`,
+				`set(version, "1")`,
+			]
+		}
+
+		metric_statements {
+			context    = "metric"
+			statements = [
+				`set(description, "")`,
+				`set(unit, "")`,
+			]
+		}
+
+		metric_statements {
+			context    = "datapoint"
+			statements = [
+				`keep_keys(attributes, ["type", "model"])`,
+				`set(exemplars, nil)`,
+			]
+		}
+
+		output {
+			metrics = [otelcol.processor.deltatocumulative.grok.input]
+		}
+	}
+
+	// One collector-owned cumulative per host, model and type. A restart resets it;
+	// rate() treats that as a counter reset. State expires after 24h and is capped.
+	otelcol.processor.deltatocumulative "grok" {
+		max_stale   = "24h"
+		max_streams = 1000
+
+		output {
+			metrics = argument.metrics_output.value
+		}
+	}
+}

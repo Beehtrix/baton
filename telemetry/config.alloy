@@ -6,6 +6,7 @@ livedebugging { enabled = false }
 import.file "codex" { filename = file.path_join(module_path, "codex.alloy") }
 import.file "runner" { filename = file.path_join(module_path, "runner.alloy") }
 import.file "claude" { filename = file.path_join(module_path, "claude.alloy") }
+import.file "grok" { filename = file.path_join(module_path, "grok.alloy") }
 runner.baton_runner_ingest "agent" {
   listen_address = "127.0.0.1:4319"
   host_name = sys.env("BATON_TELEMETRY_HOST")
@@ -29,6 +30,12 @@ codex.baton_codex_ingest "agent" {
 // Claude Code: native metrics only (run_claude enables no logs or traces exporter).
 claude.baton_claude_ingest "agent" {
   listen_address = "127.0.0.1:4320"
+  host_name = sys.env("BATON_TELEMETRY_HOST")
+  metrics_output = [otelcol.exporter.prometheus.native.input]
+}
+// Grok: native token metrics only (the CLI exports no logs or traces).
+grok.baton_grok_ingest "agent" {
+  listen_address = "127.0.0.1:4321"
   host_name = sys.env("BATON_TELEMETRY_HOST")
   metrics_output = [otelcol.exporter.prometheus.native.input]
 }

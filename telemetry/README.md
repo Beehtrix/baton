@@ -14,6 +14,7 @@ stay on the host.
 | `config.alloy` | The collector's entry point. Everything deployment-specific comes from the environment (`telemetry.env.example`). |
 | `codex.alloy` | Codex's native OTLP/HTTP, received on a loopback address the caller supplies. |
 | `claude.alloy` | Claude Code's native OTLP metrics, on `127.0.0.1:4320`. |
+| `grok.alloy` | Grok's native OTLP token metrics, on `127.0.0.1:4321`. |
 | `runner.alloy` | The runner's own summaries, task events and run spans, on `127.0.0.1:4319`. |
 | `grafana/dashboard.json` | The dashboard. Its host and data sources are variables. |
 
@@ -35,8 +36,9 @@ The collector needs Alloy's experimental stability flag
 as a user service of the runner's account, beside the runner. It runs
 whether or not the runner's timer is on.
 
-- **Listeners:** OTLP listens on `127.0.0.1:4318`. Alloy's management
-  endpoint listens on `127.0.0.1:12346`.
+- **Listeners:** Codex OTLP on `127.0.0.1:4318`, the runner on
+  `127.0.0.1:4319`, Claude metrics on `127.0.0.1:4320`, Grok metrics on
+  `127.0.0.1:4321`. Alloy's management endpoint listens on `127.0.0.1:12346`.
 - **Self metrics:** Alloy's own metrics go out every 30 seconds with
   `job=baton-alloy` and `instance=<BATON_TELEMETRY_HOST>`.
 - **Collector down:** alert on stale or absent series. A collector whose
@@ -355,6 +357,74 @@ and only for an instrumented run (`Telemetry.child_env` in `baton/hooks.py`):
 - **Cost:** `cost.usage` is Claude Code's estimate at API list prices. Under a
   subscription it is a ratio, not a bill.
 - **Logs and traces** stay off until their content gets the review Codex's got.
+
+## Grok metrics
+
+`baton.dispatch` sets Grok's exporter variables on the CLI child only, and
+only for an instrumented run (`Telemetry.child_env` in `baton/hooks.py`).
+`grok_cli.run` passes `Request.env` through and then forces the GitHub
+restrictions, so a secret override cannot restore `GH_TOKEN`. A launch with
+telemetry off, and a Grok process started outside Baton, does not set these:
+
+- `GROK_EXTERNAL_OTEL=1` (required; the exporter stays off without it);
+- `OTEL_METRICS_EXPORTER=otlp`, logs and traces `none`;
+- `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf`;
+- `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:4321/v1/metrics`;
+- `OTEL_METRIC_EXPORT_INTERVAL=1000` (1 s);
+- `OTEL_METRICS_INCLUDE_SESSION_ID=1`, so the collector can tell producers
+  apart. The attribute is removed before remote write.
+
+Temporality is not forced. The collector accepts delta and cumulative
+monotonic sums. The installed binary's actual temporality is checked on the
+runner host before release.
+
+- **Series kept:** `grok_code.token.usage` only. Prometheus names it
+  `grok_code_token_usage_total`. Other `grok_code.*` series are dropped.
+- **Labels kept:** datapoint `type` and `model`, plus resource
+  `service.name=grok-cli`, `host.name=<BATON_TELEMETRY_HOST>`, `agent=grok`.
+  `type` is `input`, `output`, `cache_read`, `reasoning` or `cache_creation`.
+  `model` matches `grok` plus one to four dot-or-alnum segments
+  (`grok-4.7`, `grok-4.6-build`). Any other value drops the point.
+  Session, user, organization, team, deployment and account attributes,
+  scope metadata, descriptions, units and exemplars are removed.
+- **Category semantics,** from the exporter source (not yet from the
+  installed binary; confirm that before release):
+  - `input` is `prompt_tokens`, the full prompt: uncached input, cache reads
+    and cache writes
+    (`TokenUsage` in `xai-grok-sampling-types` `conversation.rs`).
+  - `cache_read` is the cache-hit subset of that prompt. Consumption
+    subtracts it. A missing `cache_read` sample means zero when `input` or
+    `output` is present, because the exporter omits zero counts.
+  - `cache_creation` is the cache-write subset, already inside `input`. It
+    stays its own series and is not added again.
+  - `output` is `completion_tokens`, which includes reasoning
+    (`upload/trace.rs`: output tokens include reasoning). `reasoning` is that
+    subset and is not added on top of `output`.
+  - Consumption is `(input - cache_read) + output`. Summing the category
+    series double-counts.
+- **Per producer, then one counter.** Cumulative points are converted to
+  reset-aware increments while `session.id` or resource `service.instance.id`
+  is still present (`otelcol.processor.cumulativetodelta`). Delta points pass
+  through once. Identity is stripped only after that, and
+  `otelcol.processor.deltatocumulative` then builds one cumulative per host,
+  model and type. Dropping identity before the first conversion would merge
+  independent counters; the pipeline does not do that. A cumulative point
+  with neither identity is dropped. Gauges, histograms, non-monotonic sums
+  and unspecified temporality are dropped. A decrease that keeps the same
+  start timestamp is dropped. A restarted counter (new start timestamp)
+  counts its new total. The first sample of a cumulative whose start time
+  predates the collector is only a baseline (`initial_value = auto`); the
+  next sample contributes the increment. That is the collector-restart case.
+- **State limits.** Per-producer state expires after `max_staleness` of 1 h.
+  That processor has no stream cap; cardinality is the model pattern, the
+  five types, and session or instance ids that expire. After expiry the next
+  cumulative sample is a new first sample. The combined counter keeps state
+  for 24 h and at most 1000 streams. A collector restart clears both, so the
+  combined series resets and `rate()` treats the gap as a counter reset
+  rather than backfilling the old total.
+- **Deployment check.** On the runner host, confirm the authenticated Grok
+  binary's kind, temporality, identity, labels and category semantics against
+  this section, with captures kept local. See the issue's before-release note.
 
 ## Dashboard
 

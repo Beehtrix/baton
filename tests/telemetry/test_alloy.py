@@ -84,6 +84,10 @@ otelcol.exporter.otlphttp "sink" {
             content = content.replace('codex.alloy', 'claude.alloy').replace('codex.baton_codex_ingest', 'codex.baton_claude_ingest')
             content = content.replace('  logs_output = [otelcol.exporter.otlphttp.sink.input]\n', '')
             content = content.replace('  traces_output = [otelcol.exporter.otlphttp.sink.input]\n', '')
+        if self.kind == 'grok':
+            content = content.replace('codex.alloy', 'grok.alloy').replace('codex.baton_codex_ingest', 'codex.baton_grok_ingest')
+            content = content.replace('  logs_output = [otelcol.exporter.otlphttp.sink.input]\n', '')
+            content = content.replace('  traces_output = [otelcol.exporter.otlphttp.sink.input]\n', '')
         config.write_text(content)
         self.proc = subprocess.Popen([alloy_bin(), 'run', '--disable-reporting', '--stability.level=experimental',
                                       f'--server.http.listen-addr=127.0.0.1:{self.http_port}',
@@ -293,6 +297,175 @@ class AlloyIntegrationTest(RequiresAlloy, unittest.TestCase):
             self.assertEqual([x['aggregationTemporality'] for x in histograms], [2, 2])
             histograms.sort(key=lambda x: int(x['dataPoints'][0]['timeUnixNano']))
             self.assertEqual([x['dataPoints'][0]['sum'] for x in histograms], [100, 300])
+
+
+def grok_request(metrics, resource_attrs=None):
+    attrs = [av('service.name', MARKER), av('user.email', MARKER), av('user.id', MARKER), av('session.id', MARKER)]
+    if resource_attrs:
+        attrs.extend(resource_attrs)
+    return {'resourceMetrics': [{'resource': {'attributes': attrs},
+                                 'scopeMetrics': [{'scope': scope(), 'metrics': metrics}]}]}
+
+
+def grok_point(value, start, end, *, typ='input', model='grok-4.7', session='sess-a'):
+    attrs = [av('type', typ), av('model', model), av('user.email', MARKER), av('user.id', MARKER),
+             av('organization.id', MARKER), av('team.id', MARKER), av('deployment.id', MARKER), av('account', MARKER)]
+    if session is not None:
+        attrs.insert(0, av('session.id', session))
+    return {'startTimeUnixNano': str(start), 'timeUnixNano': str(end), 'asInt': str(int(value)),
+            'attributes': attrs,
+            'exemplars': [{'filteredAttributes': [av('leak', MARKER)], 'timeUnixNano': str(end), 'asDouble': value}]}
+
+
+def grok_sum(points, *, name='grok_code.token.usage', temporality=2, monotonic=True):
+    return {'name': name, 'description': MARKER, 'unit': MARKER,
+            'sum': {'aggregationTemporality': temporality, 'isMonotonic': monotonic, 'dataPoints': points}}
+
+
+def grok_outputs(received):
+    found = []
+    for _, payload in received:
+        for resource in payload.get('resourceMetrics', []):
+            res_attrs = resource.get('resource', {}).get('attributes', [])
+            for scoped in resource.get('scopeMetrics', []):
+                for metric in scoped.get('metrics', []):
+                    for point in metric.get('sum', {}).get('dataPoints', []):
+                        found.append((metric, point, res_attrs, scoped.get('scope', {})))
+    found.sort(key=lambda item: int(item[1]['timeUnixNano']))
+    return found
+
+
+def grok_labels(point):
+    return {item['key']: next(iter(item['value'].values())) for item in point.get('attributes', [])}
+
+
+def grok_value(point):
+    if 'asDouble' in point:
+        return float(point['asDouble'])
+    return float(point['asInt'])
+
+
+def grok_series(received, model, typ):
+    return [grok_value(point) for _, point, _, _ in grok_outputs(received)
+            if grok_labels(point).get('model') == model and grok_labels(point).get('type') == typ]
+
+
+class GrokConfigTest(unittest.TestCase):
+    def test_grok_metrics_join_the_prometheus_remote_write(self):
+        text = (Path(__file__).resolve().parents[2] / 'telemetry/config.alloy').read_text()
+        self.assertIn('filename = file.path_join(module_path, "grok.alloy")', text)
+        start = text.index('grok.baton_grok_ingest "agent"')
+        block = text[start:text.index('\n}', start) + 2]
+        self.assertIn('listen_address = "127.0.0.1:4321"', block)
+        self.assertIn('metrics_output = [otelcol.exporter.prometheus.native.input]', block)
+        self.assertNotIn('logs_output', block)
+        self.assertNotIn('traces_output', block)
+
+
+class GrokMetricsTest(RequiresAlloy, unittest.TestCase):
+    def test_independent_producers_combine_without_leaking_identity(self):
+        with AlloyHarness('grok') as h:
+            now, clock = time.time_ns(), time.time_ns()
+
+            def nxt():
+                nonlocal clock
+                clock += 1_000_000
+                return clock
+
+            def send(points, **kw):
+                h.send('metrics', grok_request([grok_sum(points, **kw)]))
+
+            def expect(model, typ, value, label):
+                before = len(grok_series(h.received, model, typ))
+                try:
+                    h.wait(lambda: len(grok_series(h.received, model, typ)) > before
+                           and grok_series(h.received, model, typ)[-1] == value)
+                except AssertionError:
+                    raise AssertionError(f'{label}: {grok_series(h.received, model, typ)} '
+                                         + ''.join(h.diagnostics)[-1500:]) from None
+
+            recent = now
+            send([grok_point(100, recent, nxt(), session='sess-a')])
+            expect('grok-4.7', 'input', 100, 'first cumulative producer')
+            send([grok_point(40, recent, nxt(), session='sess-b')])
+            expect('grok-4.7', 'input', 140, 'interleaved producer')
+            send([grok_point(150, recent, nxt(), session='sess-a')])
+            expect('grok-4.7', 'input', 190, 'first producer increment')
+            send([grok_point(70, recent, nxt(), session='sess-b')])
+            expect('grok-4.7', 'input', 220, 'second producer increment')
+            send([grok_point(150, recent, nxt(), session='sess-a')])
+            expect('grok-4.7', 'input', 220, 'repeated cumulative export')
+            # A restarted counter has a new start timestamp. The same start with a lower value is invalid.
+            send([grok_point(20, recent + 1, nxt(), session='sess-a')])
+            expect('grok-4.7', 'input', 240, 'reset')
+            send([grok_point(30, recent, nxt(), session='sess-c')])
+            expect('grok-4.7', 'input', 270, 'successive run')
+            send([grok_point(7, recent, nxt(), session=None)], temporality=1)
+            expect('grok-4.7', 'input', 277, 'delta contributes once')
+
+            old = now - 3_600_000_000_000
+            before = len(grok_outputs(h.received))
+            send([grok_point(1000, old, nxt(), session='sess-d')])
+            time.sleep(1)
+            self.assertEqual(len(grok_outputs(h.received)), before, 'cumulative that predates the collector is a baseline')
+            send([grok_point(1050, old, nxt(), session='sess-d')])
+            expect('grok-4.7', 'input', 327, 'increment after the restart baseline')
+
+            before = len(grok_outputs(h.received))
+            rejected = [
+                grok_sum([grok_point(999, recent, nxt(), model=MARKER)]),
+                grok_sum([grok_point(999, recent, nxt(), typ='prompt')]),
+                grok_sum([grok_point(999, recent, nxt(), session=None)]),
+                grok_sum([grok_point(10, recent + 1, nxt(), session='sess-a')]),
+                grok_sum([grok_point(999, recent, nxt())], monotonic=False),
+                grok_sum([grok_point(999, recent, nxt())], temporality=0),
+                grok_sum([grok_point(999, recent, nxt())], name='grok_code.cost.usage'),
+                {'name': 'grok_code.token.usage', 'description': MARKER, 'gauge': {'dataPoints': [{
+                    'asDouble': 999, 'timeUnixNano': str(nxt()),
+                    'attributes': [av('type', 'input'), av('model', 'grok-4.7'), av('session.id', 'sess-z')]}]}},
+                {'name': 'grok_code.token.usage', 'histogram': {'aggregationTemporality': 2, 'dataPoints': [{
+                    'startTimeUnixNano': str(recent), 'timeUnixNano': str(nxt()), 'count': '1', 'sum': 999,
+                    'bucketCounts': ['1'], 'explicitBounds': [],
+                    'attributes': [av('type', 'input'), av('model', 'grok-4.7'), av('session.id', 'sess-z')]}]}},
+            ]
+            h.send('metrics', grok_request(rejected))
+            time.sleep(1)
+            self.assertEqual(len(grok_outputs(h.received)), before, 'unsupported kinds, labels and identity are dropped')
+            send([grok_point(1, recent, nxt(), session=None)], temporality=1)
+            expect('grok-4.7', 'input', 328, 'later delta still counts')
+
+            h.send('metrics', grok_request(
+                [grok_sum([grok_point(11, recent, nxt(), session=None)])],
+                resource_attrs=[av('service.instance.id', 'inst-9')]))
+            expect('grok-4.7', 'input', 339, 'service.instance.id distinguishes a cumulative producer')
+            send([grok_point(9, recent, nxt(), model='grok-4.6-build', session='sess-m')])
+            expect('grok-4.6-build', 'input', 9, 'another model is its own counter')
+            self.assertEqual(grok_series(h.received, 'grok-4.7', 'input')[-1], 339)
+            send([grok_point(4, recent, nxt(), typ='cache_creation', session=None)], temporality=1)
+            expect('grok-4.7', 'cache_creation', 4, 'cache_creation stays a separate category')
+            send([grok_point(8, recent, nxt(), typ='output', session=None)], temporality=1)
+            expect('grok-4.7', 'output', 8, 'output')
+            send([grok_point(5, recent, nxt(), typ='reasoning', session=None)], temporality=1)
+            expect('grok-4.7', 'reasoning', 5, 'reasoning is not added to output')
+
+            serialized = json.dumps(h.received)
+            self.assertNotIn(MARKER, serialized)
+            self.assertNotIn('sess-a', serialized)
+            self.assertNotIn('inst-9', serialized)
+            self.assertFalse(h.errors)
+            for metric, point, res_attrs, scope_info in grok_outputs(h.received):
+                self.assertEqual(metric['name'], 'grok_code.token.usage')
+                self.assertEqual(metric['sum']['aggregationTemporality'], 2)
+                self.assertEqual(metric.get('description', ''), '')
+                self.assertEqual(metric.get('unit', ''), '')
+                self.assertFalse(point.get('exemplars'))
+                self.assertEqual(sorted(grok_labels(point)), ['model', 'type'])
+                self.assertEqual({item['key'] for item in res_attrs}, {'service.name', 'host.name', 'agent'})
+                resource_values = {item['key']: item['value']['stringValue'] for item in res_attrs}
+                self.assertEqual(resource_values, {'service.name': 'grok-cli', 'host.name': HOST, 'agent': 'grok'})
+                self.assertEqual(scope_info.get('name'), 'baton.grok.metadata')
+                self.assertEqual(scope_info.get('version'), '1')
+                self.assertFalse(scope_info.get('attributes'))
 
 
 if __name__ == '__main__': unittest.main()
