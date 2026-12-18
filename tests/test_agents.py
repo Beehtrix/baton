@@ -287,6 +287,7 @@ def test_grok_reply_is_the_last_assistant_message(env):
     args, child = env.args(), env.child_env()
     assert args[:2] == ["-p", "do it"]
     assert (child["GH_TOKEN"], child["GITHUB_TOKEN"], child["GIT_SSH_COMMAND"]) == ("no-github-for-grok", "", "/bin/false")
+    assert "GROK_EXTERNAL_OTEL" not in child
     assert "CURSOR_CONFIG_DIR" not in child
 
 

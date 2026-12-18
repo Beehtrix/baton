@@ -1,7 +1,7 @@
 """baton.dispatch and baton.hooks: one run from start to settled, with the telemetry
 record around it, against fake CLIs and a fake bin/telemetry.py. Ported from the telemetry
 and dispatch sections of tests/roles.sh and tests/cooldown.sh."""
-from conftest import fake_agent_run, runner_log, runs_counter
+from conftest import fake_agent_run, grok_stream, runner_log, runs_counter
 import json
 import os
 from pathlib import Path
@@ -201,6 +201,51 @@ def test_claude_exports_metrics_only_to_the_loopback_collector(runner):
             child["OTEL_TRACES_EXPORTER"]) == ("1", "otlp", "none", "none")
     assert child["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"] == "http://127.0.0.1:4320/v1/metrics"
     assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in os.environ
+
+
+GROK_METRIC_ENV = {
+    "GROK_EXTERNAL_OTEL": "1",
+    "OTEL_METRICS_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "none",
+    "OTEL_TRACES_EXPORTER": "none",
+    "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL": "http/protobuf",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:4321/v1/metrics",
+    "OTEL_METRICS_INCLUDE_SESSION_ID": "1",
+    "OTEL_METRIC_EXPORT_INTERVAL": "1000",
+}
+
+
+def _grok_child(runner, role="review", **env):
+    runner.plan(stream=grok_stream("RESULT: ready"))
+    out = runner.run("grok", role, env=env)
+    assert out["status"] == "success"
+    return runner.child_env()
+
+
+def test_grok_exports_metrics_only_to_the_loopback_collector(runner):
+    runner.enable_telemetry()
+    child = _grok_child(runner)
+    assert {key: child[key] for key in GROK_METRIC_ENV} == GROK_METRIC_ENV
+    assert "GROK_EXTERNAL_OTEL" not in os.environ
+
+
+def test_grok_telemetry_stays_off_without_the_enabled_file(runner):
+    child = _grok_child(runner)
+    assert "GROK_EXTERNAL_OTEL" not in child
+    assert "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT" not in child
+
+
+def test_grok_credential_restrictions_win_over_secret_overrides(runner):
+    secrets = runner.root / "secrets"
+    secrets.write_text('GH_TOKEN="real-token"\nGITHUB_TOKEN=also-real\n'
+                       'GIT_SSH_COMMAND=ssh\nGIT_TERMINAL_PROMPT=1\n')
+    runner.enable_telemetry()
+    child = _grok_child(runner, "dev", SECRET_ENV_FILE=str(secrets),
+                        SECRET_ENV_KEYS="GH_TOKEN GITHUB_TOKEN GIT_SSH_COMMAND GIT_TERMINAL_PROMPT")
+    assert (child["GH_TOKEN"], child["GITHUB_TOKEN"], child["GIT_SSH_COMMAND"],
+            child["GIT_TERMINAL_PROMPT"]) == ("no-github-for-grok", "", "/bin/false", "0")
+    assert child["GROK_EXTERNAL_OTEL"] == "1"
+    assert child["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"] == "http://127.0.0.1:4321/v1/metrics"
 
 
 @pytest.mark.parametrize("caller", ["worker", "standalone"])
