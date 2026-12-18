@@ -603,11 +603,23 @@ def process_time_zone_follows_TZ():
 
 
 @pytest.fixture(autouse=True)
-def no_runner_credentials(monkeypatch):
-    """The runner reads its keys from its environment first (#328): a developer's must not reach a test."""
-    from baton.credentials import RUNNER_KEYS
-    for key in RUNNER_KEYS:
+def no_runner_credentials(monkeypatch, tmp_path_factory):
+    """Tests can supply runner credentials explicitly, including files created under pytest's temp root.
+    An ambient HOME or config may still name the runner's real credential files.
+    """
+    from baton import credentials
+    for key in credentials.RUNNER_KEYS:
         monkeypatch.delenv(key, raising=False)
+
+    root = tmp_path_factory.getbasetemp().resolve()
+    load = credentials.load
+
+    def isolated_load(path, keys, environ=None):
+        if path is not None and not Path(path).resolve().is_relative_to(root):
+            path = None
+        return load(path, keys, environ)
+
+    monkeypatch.setattr(credentials, "load", isolated_load)
 
 
 @pytest.fixture(autouse=True)

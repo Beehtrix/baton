@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -164,6 +165,21 @@ def test_a_call_with_no_readable_target_starts_no_gh_and_is_a_mint_failure(fake,
     result = pr.gh(*args)
     assert pr.mint_failed(result) and result.returncode != 0 and not pr.transient(result)
     assert fake.runs() == [] and fake.mint.mints == []
+
+
+def test_a_mint_failure_cannot_send_telegram_using_host_credentials(fake, monkeypatch):
+    sent = []
+    monkeypatch.setattr(notify, "post", lambda *args, **kwargs: sent.append(args) or True)
+    with tempfile.TemporaryDirectory(prefix="baton-host-credentials-") as directory:
+        host_file = Path(directory) / "telegram.env"
+        host_file.write_text("TELEGRAM_BOT_TOKEN=host-token\nTELEGRAM_CHAT_ID=42\n")
+        host_file.chmod(0o600)
+        telegram = replace(fake.session.config.telegram, env_file=host_file)
+        fake.session = replace(fake.session, config=replace(fake.session.config, telegram=telegram))
+        result = pr.gh("api", "user")
+    assert pr.mint_failed(result) and fake.runs() == []
+    assert "the gh arguments name no repository" in runner_log(fake.session.config.paths.logs)
+    assert sent == []
 
 
 def test_the_direct_single_shot_read_of_a_spec_issue_uses_its_repository_s_token(fake):
