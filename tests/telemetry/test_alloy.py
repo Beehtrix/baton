@@ -372,11 +372,14 @@ class GrokMetricsTest(RequiresAlloy, unittest.TestCase):
                 clock += 1_000_000
                 return clock
 
-            def send(points, **kw):
-                h.send('metrics', grok_request([grok_sum(points, **kw)]))
+            def send(points, *, resource_attrs=None, **kw):
+                h.send('metrics', grok_request([grok_sum(points, **kw)], resource_attrs))
 
-            def expect(model, typ, value, label):
+            def observe(points, model, typ, value, label, **kw):
+                # The sink records the export on another thread. Count before send, or a fast
+                # pipeline lands the point before the wait starts and the wait looks for another.
                 before = len(grok_series(h.received, model, typ))
+                send(points, **kw)
                 try:
                     h.wait(lambda: len(grok_series(h.received, model, typ)) > before
                            and grok_series(h.received, model, typ)[-1] == value)
@@ -385,31 +388,31 @@ class GrokMetricsTest(RequiresAlloy, unittest.TestCase):
                                          + ''.join(h.diagnostics)[-1500:]) from None
 
             recent = now
-            send([grok_point(100, recent, nxt(), session='sess-a')])
-            expect('grok-4.7', 'input', 100, 'first cumulative producer')
-            send([grok_point(40, recent, nxt(), session='sess-b')])
-            expect('grok-4.7', 'input', 140, 'interleaved producer')
-            send([grok_point(150, recent, nxt(), session='sess-a')])
-            expect('grok-4.7', 'input', 190, 'first producer increment')
-            send([grok_point(70, recent, nxt(), session='sess-b')])
-            expect('grok-4.7', 'input', 220, 'second producer increment')
-            send([grok_point(150, recent, nxt(), session='sess-a')])
-            expect('grok-4.7', 'input', 220, 'repeated cumulative export')
+            observe([grok_point(100, recent, nxt(), session='sess-a')],
+                    'grok-4.7', 'input', 100, 'first cumulative producer')
+            observe([grok_point(40, recent, nxt(), session='sess-b')],
+                    'grok-4.7', 'input', 140, 'interleaved producer')
+            observe([grok_point(150, recent, nxt(), session='sess-a')],
+                    'grok-4.7', 'input', 190, 'first producer increment')
+            observe([grok_point(70, recent, nxt(), session='sess-b')],
+                    'grok-4.7', 'input', 220, 'second producer increment')
+            observe([grok_point(150, recent, nxt(), session='sess-a')],
+                    'grok-4.7', 'input', 220, 'repeated cumulative export')
             # A restarted counter has a new start timestamp. The same start with a lower value is invalid.
-            send([grok_point(20, recent + 1, nxt(), session='sess-a')])
-            expect('grok-4.7', 'input', 240, 'reset')
-            send([grok_point(30, recent, nxt(), session='sess-c')])
-            expect('grok-4.7', 'input', 270, 'successive run')
-            send([grok_point(7, recent, nxt(), session=None)], temporality=1)
-            expect('grok-4.7', 'input', 277, 'delta contributes once')
+            observe([grok_point(20, recent + 1, nxt(), session='sess-a')],
+                    'grok-4.7', 'input', 240, 'reset')
+            observe([grok_point(30, recent, nxt(), session='sess-c')],
+                    'grok-4.7', 'input', 270, 'successive run')
+            observe([grok_point(7, recent, nxt(), session=None)],
+                    'grok-4.7', 'input', 277, 'delta contributes once', temporality=1)
 
             old = now - 3_600_000_000_000
             before = len(grok_outputs(h.received))
             send([grok_point(1000, old, nxt(), session='sess-d')])
             time.sleep(1)
             self.assertEqual(len(grok_outputs(h.received)), before, 'cumulative that predates the collector is a baseline')
-            send([grok_point(1050, old, nxt(), session='sess-d')])
-            expect('grok-4.7', 'input', 327, 'increment after the restart baseline')
+            observe([grok_point(1050, old, nxt(), session='sess-d')],
+                    'grok-4.7', 'input', 327, 'increment after the restart baseline')
 
             before = len(grok_outputs(h.received))
             rejected = [
@@ -431,22 +434,21 @@ class GrokMetricsTest(RequiresAlloy, unittest.TestCase):
             h.send('metrics', grok_request(rejected))
             time.sleep(1)
             self.assertEqual(len(grok_outputs(h.received)), before, 'unsupported kinds, labels and identity are dropped')
-            send([grok_point(1, recent, nxt(), session=None)], temporality=1)
-            expect('grok-4.7', 'input', 328, 'later delta still counts')
+            observe([grok_point(1, recent, nxt(), session=None)],
+                    'grok-4.7', 'input', 328, 'later delta still counts', temporality=1)
 
-            h.send('metrics', grok_request(
-                [grok_sum([grok_point(11, recent, nxt(), session=None)])],
-                resource_attrs=[av('service.instance.id', 'inst-9')]))
-            expect('grok-4.7', 'input', 339, 'service.instance.id distinguishes a cumulative producer')
-            send([grok_point(9, recent, nxt(), model='grok-4.6-build', session='sess-m')])
-            expect('grok-4.6-build', 'input', 9, 'another model is its own counter')
+            observe([grok_point(11, recent, nxt(), session=None)],
+                    'grok-4.7', 'input', 339, 'service.instance.id distinguishes a cumulative producer',
+                    resource_attrs=[av('service.instance.id', 'inst-9')])
+            observe([grok_point(9, recent, nxt(), model='grok-4.6-build', session='sess-m')],
+                    'grok-4.6-build', 'input', 9, 'another model is its own counter')
             self.assertEqual(grok_series(h.received, 'grok-4.7', 'input')[-1], 339)
-            send([grok_point(4, recent, nxt(), typ='cache_creation', session=None)], temporality=1)
-            expect('grok-4.7', 'cache_creation', 4, 'cache_creation stays a separate category')
-            send([grok_point(8, recent, nxt(), typ='output', session=None)], temporality=1)
-            expect('grok-4.7', 'output', 8, 'output')
-            send([grok_point(5, recent, nxt(), typ='reasoning', session=None)], temporality=1)
-            expect('grok-4.7', 'reasoning', 5, 'reasoning is not added to output')
+            observe([grok_point(4, recent, nxt(), typ='cache_creation', session=None)],
+                    'grok-4.7', 'cache_creation', 4, 'cache_creation stays a separate category', temporality=1)
+            observe([grok_point(8, recent, nxt(), typ='output', session=None)],
+                    'grok-4.7', 'output', 8, 'output', temporality=1)
+            observe([grok_point(5, recent, nxt(), typ='reasoning', session=None)],
+                    'grok-4.7', 'reasoning', 5, 'reasoning is not added to output', temporality=1)
 
             serialized = json.dumps(h.received)
             self.assertNotIn(MARKER, serialized)
