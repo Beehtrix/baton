@@ -81,15 +81,71 @@ def _token_rate_panel(title, legend):
     return panel, target['expr']
 
 
+_RATE = '[$__rate_interval]'
+
+
+def _native_piece(by, selector, typ):
+    return (f'sum by ({by}) (rate(grok_code_token_usage_total{{{selector},type="{typ}"}}{_RATE}))')
+
+
+def _native_consumption(by, selector):
+    """(input - cache_read) + output, and empty when both input and output are absent."""
+    incoming, outgoing, cached = (_native_piece(by, selector, typ) for typ in ('input', 'output', 'cache_read'))
+    anchor = f'({incoming} or on({by}) {outgoing})'
+    return (f'(({incoming} or on({by}) {outgoing} * 0) + ({outgoing} or on({by}) {incoming} * 0)'
+            f' - ({cached} or on({by}) {anchor} * 0))')
+
+
+def vendor_rate_expr():
+    grok = 'host_name="$host",agent="grok"'
+    ledger = (
+        'sum by (agent) (rate(baton_tokens_total{hostname="$host",agent!="grok",type!="cache_read"}'
+        + _RATE + ') unless rate(baton_tokens_total{hostname="$host",agent="codex",type="reasoning"}'
+        + _RATE + '))'
+    )
+    native = _native_consumption('agent', grok)
+    present = f'({_native_piece("agent", grok, "input")} or on(agent) {_native_piece("agent", grok, "output")})'
+    joined = (
+        f'({ledger} or on(agent) {native}) * 60 * on(agent) group_left(display_name) '
+        '(max by (agent, display_name) (baton_vendor_info{hostname="$host"}) or on() '
+        'max by (agent, display_name) (last_over_time(baton_vendor_info{hostname="$host"}[5m])))'
+    )
+    missing = (
+        'label_replace((max by (agent, display_name) (baton_vendor_info{hostname="$host",agent="grok"}) '
+        f'unless on(agent) {present}) * 0 + (0/0), "display_name", "$1 native unavailable", '
+        '"display_name", "(.*)")'
+    )
+    return f'{joined} or {missing}'
+
+
+def type_rate_expr():
+    ledger = (
+        'sum by (type) (rate(baton_tokens_total{hostname="$host",agent=~"${agent:regex}",agent!="grok"}'
+        f'{_RATE}))'
+    )
+    native = (
+        'sum by (type) (rate(grok_code_token_usage_total{host_name="$host",agent="grok",'
+        f'agent=~"${{agent:regex}}"}}{_RATE}))'
+    )
+    combined = f'(({ledger} or on(type) {native} * 0) + ({native} or on(type) {ledger} * 0))'
+    incomplete = (
+        'count(baton_vendor_info{hostname="$host",agent="grok",agent=~"${agent:regex}"}) unless on() '
+        'count(rate(grok_code_token_usage_total{host_name="$host",agent="grok",'
+        f'agent=~"${{agent:regex}}"}}{_RATE}))'
+    )
+    gate = f'((vector(1) unless on() ({incomplete})) or on() vector(0/0))'
+    return f'{combined} * on() group_left() {gate} * 60'
+
+
 def test_dashboard_token_rate_by_vendor_counts_tokens_and_joins_display_names():
     panel, expression = _token_rate_panel('Token rate by vendor', '{{display_name}}')
-    assert (
-        'sum by (agent) (rate(baton_tokens_total{hostname="$host",type!="cache_read"}[$__rate_interval])'
-        ' unless rate(baton_tokens_total{hostname="$host",agent="codex",type="reasoning"}'
-        '[$__rate_interval])) * 60 * on(agent) group_left(display_name)' in expression
-    )
-    for phrase in ('Codex', 'reasoning', 'cache reads', 'reconciliation', 'Agent or Role'):
+    assert expression == vendor_rate_expr()
+    for phrase in ('Codex', 'reasoning', 'cache reads', 'reconciliation', 'Agent or Role',
+                   'native unavailable', 'ledger'):
         assert phrase in panel['description']
+    assert 'agent!="grok"' in expression
+    assert expression.count('type="reasoning"') == 1
+    assert 'type="cache_creation"' not in expression
     assert 'baton_vendor_info{hostname="$host"}' in expression
     assert 'group_left(display_name)' in expression
     assert '${agent' not in expression
@@ -98,11 +154,10 @@ def test_dashboard_token_rate_by_vendor_counts_tokens_and_joins_display_names():
 
 def test_dashboard_token_rate_by_type_follows_agent_filter_with_cache_read_on_right_axis():
     panel, expression = _token_rate_panel('Token rate by type', '{{type}}')
-    assert expression == (
-        'sum by (type) (rate(baton_tokens_total{hostname="$host",agent=~"${agent:regex}"}'
-        '[$__rate_interval])) * 60'
-    )
+    assert expression == type_rate_expr()
     assert 'reasoning is already included in output' in panel['description']
+    assert 'agent!="grok"' in expression and 'grok_code_token_usage_total' in expression
+    assert 'vector(0/0)' in expression and '${agent:regex}' in expression
     (override,) = [
         override for override in panel['fieldConfig']['overrides']
         if override['matcher'] == {'id': 'byName', 'options': 'cache_read'}
@@ -122,19 +177,22 @@ def test_dashboard_reflows_native_and_investigation_panels():
         ('Mean tool duration', 12, 116, 12, 7),
         ('Claude native telemetry · historical trends', 0, 123, 24, 1),
         ('Claude cost rate (API list price)', 0, 124, 24, 7),
-        ('Task outcomes and investigation', 0, 131, 24, 1),
-        ('Task history · select a task to inspect events', 0, 132, 24, 10),
-        ('Task events · reviews, CI and handoffs', 0, 142, 24, 10),
-        ('Detailed logs in Loki Explore', 0, 152, 24, 3),
-        ('Recent run traces', 0, 155, 24, 8),
-        ('Coverage and interpretation', 0, 163, 24, 5),
-        ('Vendor contribution · last 30 days (collect only)', 0, 168, 24, 1),
-        ('How contribution is counted', 0, 169, 24, 4),
-        ('Implementation by author vendor and model', 0, 173, 24, 8),
-        ('Handoffs by author and reason', 0, 181, 24, 7),
-        ('Reviews by reviewer vendor', 0, 188, 24, 6),
-        ('Runs by vendor, role and model', 0, 194, 24, 9),
-        ('GitHub rate limit remaining', 0, 203, 24, 8),
+        ('Grok native telemetry', 0, 131, 24, 1),
+        ('Grok token rate by model', 0, 132, 24, 7),
+        ('Grok token rate by type', 0, 139, 24, 7),
+        ('Task outcomes and investigation', 0, 146, 24, 1),
+        ('Task history · select a task to inspect events', 0, 147, 24, 10),
+        ('Task events · reviews, CI and handoffs', 0, 157, 24, 10),
+        ('Detailed logs in Loki Explore', 0, 167, 24, 3),
+        ('Recent run traces', 0, 170, 24, 8),
+        ('Coverage and interpretation', 0, 178, 24, 5),
+        ('Vendor contribution · last 30 days (collect only)', 0, 183, 24, 1),
+        ('How contribution is counted', 0, 184, 24, 4),
+        ('Implementation by author vendor and model', 0, 188, 24, 8),
+        ('Handoffs by author and reason', 0, 196, 24, 7),
+        ('Reviews by reviewer vendor', 0, 203, 24, 6),
+        ('Runs by vendor, role and model', 0, 209, 24, 9),
+        ('GitHub rate limit remaining', 0, 218, 24, 8),
     ]
     for title, *position in expected:
         grid = panels[title]['gridPos']
@@ -172,9 +230,11 @@ def test_dashboard_token_stat_counts_live_usage(label, window, range_query):
     } in defaults['mappings']
     assert panel['options']['reduceOptions']['calcs'] == ['last']
     assert panel['options']['graphMode'] == ('area' if range_query else 'none')
-    for phrase in ('Host and Agent', 'all roles', 'live usage', 'reconciliation', 'baseline reset',
-                   'partially covered', 'backfilled', 'insufficient samples', 'N/A', 'zero'):
+    for phrase in ('Ledger totals for every vendor', 'Host and Agent', 'all roles', 'live usage',
+                   'reconciliation', 'baseline reset', 'partially covered', 'backfilled',
+                   'insufficient samples', 'N/A', 'zero'):
         assert phrase in panel['description']
+    assert 'grok_code_token_usage' not in target['expr']
     if range_query:
         assert 'rolling one-hour total' in panel['description']
 
@@ -182,5 +242,80 @@ def test_dashboard_token_stat_counts_live_usage(label, window, range_query):
 def test_dashboard_overview_explains_live_token_coverage():
     description = json.loads(DASHBOARD.read_text())['description']
     for phrase in ('Host and Agent', 'all roles', 'live usage', 'reconciliation',
-                   'partially covered', 'baseline reset', 'backfilled', 'insufficient samples', 'N/A'):
+                   'partially covered', 'baseline reset', 'backfilled', 'insufficient samples', 'N/A',
+                   'ledger for every vendor'):
         assert phrase in description
+
+
+def _grok_model_expr():
+    selector = 'host_name="$host",agent="grok",agent=~"${agent:regex}"'
+    return _native_consumption('model', selector) + ' * 60'
+
+
+def _grok_type_expr():
+    return ('sum by (type) (rate(grok_code_token_usage_total{host_name="$host",agent="grok",'
+            'agent=~"${agent:regex}"}[$__rate_interval])) * 60')
+
+
+def test_dashboard_grok_native_rates_follow_host_and_agent():
+    panels = _top_level_panels()
+    model, kind = panels['Grok token rate by model'], panels['Grok token rate by type']
+    assert model['targets'][0]['expr'] == _grok_model_expr()
+    assert kind['targets'][0]['expr'] == _grok_type_expr()
+    assert model['targets'][0]['legendFormat'] == '{{model}}'
+    assert kind['targets'][0]['legendFormat'] == '{{type}}'
+    for panel in (model, kind):
+        assert panel['fieldConfig']['defaults']['noValue'] == 'N/A'
+        assert 'or vector(0)' not in panel['targets'][0]['expr']
+        assert 'host_name="$host"' in panel['targets'][0]['expr']
+        assert 'agent=~"${agent:regex}"' in panel['targets'][0]['expr']
+    assert 'must not be summed' in kind['description']
+    assert 'cache reads' in model['description']
+    override = next(item for item in kind['fieldConfig']['overrides']
+                    if item['matcher'] == {'id': 'byName', 'options': 'cache_read'})
+    assert {'id': 'custom.axisPlacement', 'value': 'right'} in override['properties']
+    historical = ('Implementation by author vendor and model', 'Runs by vendor, role and model',
+                  'Reviews by reviewer vendor', 'Handoffs by author and reason')
+    for title in historical:
+        assert 'grok_code' not in json.dumps(panels[title])
+
+
+def native_consumption(samples):
+    """Tokens consumed from one native sample. None when neither input nor output was exported."""
+    if 'input' not in samples and 'output' not in samples:
+        return None
+    return samples.get('input', 0) - samples.get('cache_read', 0) + samples.get('output', 0)
+
+
+def live_vendor_rates(ledger, grok_native, *, grok_known):
+    """Ledger consumption by agent, with Grok replaced by its native total when that exists."""
+    rates = {agent: value for agent, value in ledger.items() if agent != 'grok'}
+    if grok_native is not None:
+        rates['grok'] = grok_native
+    return rates, bool(grok_known and 'grok' not in rates)
+
+
+def test_native_series_exclude_duplicate_consumption_and_overlapping_categories():
+    overlapped = {'input': 100, 'cache_read': 40, 'cache_creation': 5, 'output': 10, 'reasoning': 8}
+    assert native_consumption(overlapped) == 70
+    assert native_consumption({'input': 100, 'output': 10, 'reasoning': 8}) == 110
+    assert native_consumption({'output': 10, 'reasoning': 10}) == 10
+    assert native_consumption({'cache_read': 40, 'reasoning': 8}) is None
+    assert native_consumption({}) is None
+    # Grok-only: the ledger value is not added to, or substituted for, the native total.
+    rates, unavailable = live_vendor_rates({'grok': 999}, native_consumption(overlapped), grok_known=True)
+    assert rates == {'grok': 70} and not unavailable
+    # Mixed selection keeps other vendors' ledger totals and Grok's native total.
+    rates, unavailable = live_vendor_rates({'claude': 12, 'grok': 999}, 70, grok_known=True)
+    assert rates == {'claude': 12, 'grok': 70} and not unavailable
+    # A non-Grok filter never invents a Grok series.
+    rates, unavailable = live_vendor_rates({'codex': 5}, None, grok_known=False)
+    assert rates == {'codex': 5} and not unavailable
+    # Missing native samples stay unavailable rather than falling back to the Grok ledger.
+    rates, unavailable = live_vendor_rates({'claude': 12, 'grok': 999}, None, grok_known=True)
+    assert rates == {'claude': 12} and unavailable
+    vendor = vendor_rate_expr()
+    assert 'agent!="grok"' in vendor and 'type="input"' in vendor and 'type="cache_read"' in vendor
+    assert 'type="reasoning"' in vendor and vendor.count('type="reasoning"') == 1
+    kind = type_rate_expr()
+    assert 'agent!="grok"' in kind and 'vector(0/0)' in kind

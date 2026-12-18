@@ -2,7 +2,7 @@
   "id": null,
   "uid": "baton",
   "title": "Baton",
-  "description": "Agent scheduler state, live token usage, validated run consumption, native telemetry and Tempo traces. Incremental coverage for issue #142; unavailable pipeline/quality/pricing data is explicitly identified. Provider quota snapshots include 5h/weekly balances, runner headroom, resets and independent observation freshness.\n\n**Live telemetry from $host.** State refreshes every minute. Daily counters follow **America/Los_Angeles** and include manual runs. Current executions and Agent activity always show all Agents. Run summaries follow Agent and Role. Task history spans all vendors.\n\nToken totals follow Host and Agent across all roles. They measure observed counter increases from live usage and final reconciliation. Earlier run history is not backfilled. The 24h and 7d windows may be partially covered after rollout or a baseline reset. Totals show N/A with insufficient samples and zero when valid samples show no increase.\n\nTask episodes and events start after their instrumentation rollout. Earlier runs are not backfilled. Task identity links review, CI, handoff and run consumption. Missing data is **N/A / Unknown**. Pricing, quality-rate cohorts and CI/dispatch live health are still pending.\n\nDashboard updates are managed in Git and applied automatically by Argo CD.",
+  "description": "Agent scheduler state, live token usage, validated run consumption, native telemetry and Tempo traces. Incremental coverage for issue #142; unavailable pipeline/quality/pricing data is explicitly identified. Provider quota snapshots include 5h/weekly balances, runner headroom, resets and independent observation freshness.\n\n**Live telemetry from $host.** State refreshes every minute. Daily counters follow **America/Los_Angeles** and include manual runs. Current executions and Agent activity always show all Agents. Run summaries follow Agent and Role. Task history spans all vendors.\n\nToken totals follow Host and Agent across all roles. They measure observed counter increases from live usage and final reconciliation. Earlier run history is not backfilled. The 24h and 7d windows may be partially covered after rollout or a baseline reset. Totals show N/A with insufficient samples and zero when valid samples show no increase.\n\nThe token tiles stay on the ledger for every vendor so history remains across the native Grok rollout. Live Grok rates use native counters and do not add the Grok ledger alongside them.\n\nTask episodes and events start after their instrumentation rollout. Earlier runs are not backfilled. Task identity links review, CI, handoff and run consumption. Missing data is **N/A / Unknown**. Pricing, quality-rate cohorts and CI/dispatch live health are still pending.\n\nDashboard updates are managed in Git and applied automatically by Argo CD.",
   "tags": [
     "baton",
     "agents",
@@ -553,7 +553,7 @@
       "id": 137,
       "type": "stat",
       "title": "Tokens · last hour",
-      "description": "Observed increases in the live token counter, following Host and Agent across all roles. Totals exclude cache reads and separate Codex reasoning because Codex output already includes reasoning. The counter includes live usage and final reconciliation. Vendors without live usage contribute at reconciliation. Earlier run history is not backfilled, so windows may be partially covered after rollout or a baseline reset. With insufficient samples the total is N/A. Valid samples with no increase show zero. The area sparkline shows the rolling one-hour total.",
+      "description": "Ledger totals for every vendor, including Grok, with end-of-run reconciliation. Observed increases in the live token counter, following Host and Agent across all roles. Totals exclude cache reads and separate Codex reasoning because Codex output already includes reasoning. The counter includes live usage and final reconciliation. Vendors without live usage contribute at reconciliation. Earlier run history is not backfilled, so windows may be partially covered after rollout or a baseline reset. With insufficient samples the total is N/A. Valid samples with no increase show zero. The area sparkline shows the rolling one-hour total.",
       "gridPos": {
         "x": 12,
         "y": 1,
@@ -1455,7 +1455,7 @@
       "id": 142,
       "type": "timeseries",
       "title": "Token rate by vendor",
-      "description": "Tokens per minute, from baton_tokens_total, which the collector raises about once a minute during a run and reconciles once when the run ends. Values update while runs are going; a step at a run's end is that reconciliation, not new usage. A vendor without live usage appears only at the end of its run. Totals exclude cache reads and the separate Codex reasoning series because Codex output already includes reasoning. Follows Host and shows all vendors and roles regardless of the Agent or Role filter. Earlier run history is not backfilled after rollout or a baseline reset. Insufficient samples leave gaps.",
+      "description": "Tokens per minute. Grok uses native grok_code.token.usage: consumption is input minus cache reads plus output, because native input includes cached input and cache writes, and native output includes reasoning. Other vendors use baton_tokens_total, which the collector raises about once a minute during a run and reconciles once at end-of-run reconciliation. Grok's ledger series is not included alongside native Grok. Totals exclude cache reads and the separate Codex reasoning series because Codex output already includes reasoning. When native Grok samples are missing the Grok series is native unavailable, a gap rather than zero or a ledger fallback. Follows Host and shows all vendors and roles regardless of the Agent or Role filter. Earlier run history is not backfilled after rollout or a baseline reset. Insufficient samples leave gaps.",
       "gridPos": {
         "x": 0,
         "y": 20,
@@ -1473,7 +1473,7 @@
             "type": "prometheus",
             "uid": "${prometheus}"
           },
-          "expr": "sum by (agent) (rate(baton_tokens_total{hostname=\"$host\",type!=\"cache_read\"}[$__rate_interval]) unless rate(baton_tokens_total{hostname=\"$host\",agent=\"codex\",type=\"reasoning\"}[$__rate_interval])) * 60 * on(agent) group_left(display_name) (max by (agent, display_name) (baton_vendor_info{hostname=\"$host\"}) or on() max by (agent, display_name) (last_over_time(baton_vendor_info{hostname=\"$host\"}[5m])))",
+          "expr": "(sum by (agent) (rate(baton_tokens_total{hostname=\"$host\",agent!=\"grok\",type!=\"cache_read\"}[$__rate_interval]) unless rate(baton_tokens_total{hostname=\"$host\",agent=\"codex\",type=\"reasoning\"}[$__rate_interval])) or on(agent) ((sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"input\"}[$__rate_interval])) or on(agent) sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"output\"}[$__rate_interval])) * 0) + (sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"output\"}[$__rate_interval])) or on(agent) sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"input\"}[$__rate_interval])) * 0) - (sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"cache_read\"}[$__rate_interval])) or on(agent) (sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"input\"}[$__rate_interval])) or on(agent) sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"output\"}[$__rate_interval]))) * 0))) * 60 * on(agent) group_left(display_name) (max by (agent, display_name) (baton_vendor_info{hostname=\"$host\"}) or on() max by (agent, display_name) (last_over_time(baton_vendor_info{hostname=\"$host\"}[5m]))) or label_replace((max by (agent, display_name) (baton_vendor_info{hostname=\"$host\",agent=\"grok\"}) unless on(agent) (sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"input\"}[$__rate_interval])) or on(agent) sum by (agent) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",type=\"output\"}[$__rate_interval])))) * 0 + (0/0), \"display_name\", \"$1 native unavailable\", \"display_name\", \"(.*)\")",
           "legendFormat": "{{display_name}}",
           "instant": false,
           "range": true,
@@ -1522,7 +1522,7 @@
       "id": 143,
       "type": "timeseries",
       "title": "Token rate by type",
-      "description": "Tokens per minute, from baton_tokens_total, which the collector raises about once a minute during a run and reconciles once when the run ends. Values update while runs are going; a step at a run's end is that reconciliation, not new usage. A vendor without live usage appears only at the end of its run. Token types are input, cache_write, output, reasoning and cache_read. Follows the Agent filter, unlike the busy fraction. cache_read is drawn on the right axis so it does not flatten the other series. For Codex, reasoning is already included in output (as the Tokens · 24h description says), so those two series overlap and must not be summed.",
+      "description": "Tokens per minute by type. Non-Grok vendors use the ledger counter. Grok uses native categories and its ledger counters are not included. Native input includes cache reads and cache writes, and native output includes reasoning, so those category series overlap and must not be summed. For Codex, reasoning is already included in output, so those two series overlap and must not be summed. cache_read is drawn on the right axis so it does not flatten the other series. When the Agent filter includes Grok and native samples are missing, the panel is unavailable instead of showing a partial total. Follows the Agent filter, unlike the busy fraction.",
       "gridPos": {
         "x": 12,
         "y": 20,
@@ -1540,7 +1540,7 @@
             "type": "prometheus",
             "uid": "${prometheus}"
           },
-          "expr": "sum by (type) (rate(baton_tokens_total{hostname=\"$host\",agent=~\"${agent:regex}\"}[$__rate_interval])) * 60",
+          "expr": "((sum by (type) (rate(baton_tokens_total{hostname=\"$host\",agent=~\"${agent:regex}\",agent!=\"grok\"}[$__rate_interval])) or on(type) sum by (type) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\"}[$__rate_interval])) * 0) + (sum by (type) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\"}[$__rate_interval])) or on(type) sum by (type) (rate(baton_tokens_total{hostname=\"$host\",agent=~\"${agent:regex}\",agent!=\"grok\"}[$__rate_interval])) * 0)) * on() group_left() ((vector(1) unless on() (count(baton_vendor_info{hostname=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\"}) unless on() count(rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\"}[$__rate_interval])))) or on() vector(0/0)) * 60",
           "legendFormat": "{{type}}",
           "instant": false,
           "range": true,
@@ -1602,7 +1602,7 @@
       "id": 138,
       "type": "stat",
       "title": "Tokens · 24h",
-      "description": "Observed increases in the live token counter, following Host and Agent across all roles. Totals exclude cache reads and separate Codex reasoning because Codex output already includes reasoning. The counter includes live usage and final reconciliation. Vendors without live usage contribute at reconciliation. Earlier run history is not backfilled, so windows may be partially covered after rollout or a baseline reset. With insufficient samples the total is N/A. Valid samples with no increase show zero.",
+      "description": "Ledger totals for every vendor, including Grok, with end-of-run reconciliation. Observed increases in the live token counter, following Host and Agent across all roles. Totals exclude cache reads and separate Codex reasoning because Codex output already includes reasoning. The counter includes live usage and final reconciliation. Vendors without live usage contribute at reconciliation. Earlier run history is not backfilled, so windows may be partially covered after rollout or a baseline reset. With insufficient samples the total is N/A. Valid samples with no increase show zero.",
       "gridPos": {
         "x": 0,
         "y": 36,
@@ -1676,7 +1676,7 @@
       "id": 139,
       "type": "stat",
       "title": "Tokens · 7d",
-      "description": "Observed increases in the live token counter, following Host and Agent across all roles. Totals exclude cache reads and separate Codex reasoning because Codex output already includes reasoning. The counter includes live usage and final reconciliation. Vendors without live usage contribute at reconciliation. Earlier run history is not backfilled, so windows may be partially covered after rollout or a baseline reset. With insufficient samples the total is N/A. Valid samples with no increase show zero.",
+      "description": "Ledger totals for every vendor, including Grok, with end-of-run reconciliation. Observed increases in the live token counter, following Host and Agent across all roles. Totals exclude cache reads and separate Codex reasoning because Codex output already includes reasoning. The counter includes live usage and final reconciliation. Vendors without live usage contribute at reconciliation. Earlier run history is not backfilled, so windows may be partially covered after rollout or a baseline reset. With insufficient samples the total is N/A. Valid samples with no increase show zero.",
       "gridPos": {
         "x": 12,
         "y": 36,
@@ -4724,13 +4724,168 @@
       }
     },
     {
+      "id": 145,
+      "type": "row",
+      "title": "Grok native telemetry",
+      "description": "",
+      "gridPos": {
+        "x": 0,
+        "y": 131,
+        "w": 24,
+        "h": 1
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 146,
+      "type": "timeseries",
+      "title": "Grok token rate by model",
+      "description": "Native grok_code.token.usage per model, in tokens per minute. Consumption is input minus cache reads plus output. Native input includes cached input and cache writes; output includes reasoning, which is not added again. Missing native samples are gaps, not zeros. Follows Host and Agent.",
+      "gridPos": {
+        "x": 0,
+        "y": 132,
+        "w": 24,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "((sum by (model) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\",type=\"input\"}[$__rate_interval])) or on(model) sum by (model) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\",type=\"output\"}[$__rate_interval])) * 0) + (sum by (model) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\",type=\"output\"}[$__rate_interval])) or on(model) sum by (model) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\",type=\"input\"}[$__rate_interval])) * 0) - (sum by (model) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\",type=\"cache_read\"}[$__rate_interval])) or on(model) (sum by (model) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\",type=\"input\"}[$__rate_interval])) or on(model) sum by (model) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\",type=\"output\"}[$__rate_interval]))) * 0)) * 60",
+          "legendFormat": "{{model}}",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "auto",
+            "spanNulls": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "pointSize": 4
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 147,
+      "type": "timeseries",
+      "title": "Grok token rate by type",
+      "description": "Native categories per minute: input, output, cache_read, reasoning and cache_creation. Input includes cache reads and cache writes. Output includes reasoning. These series overlap and must not be summed. cache_read is on the right axis. Missing samples are gaps, not zeros. Follows Host and Agent.",
+      "gridPos": {
+        "x": 0,
+        "y": 139,
+        "w": 24,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (type) (rate(grok_code_token_usage_total{host_name=\"$host\",agent=\"grok\",agent=~\"${agent:regex}\"}[$__rate_interval])) * 60",
+          "legendFormat": "{{type}}",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "auto",
+            "spanNulls": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "pointSize": 4
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cache_read"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "id": 32,
       "type": "row",
       "title": "Task outcomes and investigation",
       "description": "",
       "gridPos": {
         "x": 0,
-        "y": 131,
+        "y": 146,
         "w": 24,
         "h": 1
       },
@@ -4744,7 +4899,7 @@
       "description": "Latest snapshot per task episode within the latest 500 matching records. Active means no terminal event has been observed, not that a CLI is running. Task totals span all vendors and ignore Agent/Role filters. A token category is N/A if any completed invocation lacks complete usage. Duration ends at the last observed event; it does not keep increasing while idle. Elapsed includes idle time. Recorded active spans completed attempts; timing coverage is partial for mixed old/new history. Model, local checks and CI wait are measured separately; absent history stays unavailable. Trace opens the task's Tempo trace: one span per run, with exact gaps between runs and Codex native spans nested under each run. Tasks whose runs predate shared task traces open an empty trace; use Recent runs for those.",
       "gridPos": {
         "x": 0,
-        "y": 132,
+        "y": 147,
         "w": 24,
         "h": 10
       },
@@ -5311,7 +5466,7 @@
       "description": "Deduplicated task events from rollout onward; all vendors, independent of Agent/Role filters. CI no_checks, pending, timeout and infrastructure errors are distinct from pass/failure. Planned approval is separate from abnormal handoff. Click Task ID for the full Loki history.",
       "gridPos": {
         "x": 0,
-        "y": 142,
+        "y": 157,
         "w": 24,
         "h": 10
       },
@@ -5611,7 +5766,7 @@
       "title": "Detailed logs in Loki Explore",
       "gridPos": {
         "x": 0,
-        "y": 152,
+        "y": 167,
         "w": 24,
         "h": 3
       },
@@ -5627,7 +5782,7 @@
       "description": "One row per trace. Runs of one task share a trace (trace ID = task ID without dashes), so a task row holds every run span; runs without a task (quota probes) and runs before shared task traces are one trace each. CI spans are not yet implemented. Open a trace ID to inspect native Codex child spans and use Tempo trace-to-logs correlation.",
       "gridPos": {
         "x": 0,
-        "y": 155,
+        "y": 170,
         "w": 24,
         "h": 8
       },
@@ -5661,13 +5816,13 @@
       "description": "",
       "gridPos": {
         "x": 0,
-        "y": 163,
+        "y": 178,
         "w": 24,
         "h": 5
       },
       "options": {
         "mode": "markdown",
-        "content": "**Available:** scheduler state, daily launches/caps/cooldowns, run summaries, Codex native telemetry, per-run traces, and task episode/event collection from its rollout.\n\nTask history keeps the latest snapshot per episode within the latest 500 matching log records. Active means no terminal event observed. Each handoff ends an episode; resumed work receives a new Task ID. Review events identify completed verdicts, not CLI exit success. Task Token categories are N/A when usage is incomplete; native counters must not be added to summaries.\n\n**Still pending:** live Claude/Grok usage verification/native integration, model pricing, CI/dispatch live execution health, quality-rate cohorts and alert rollout. Manual actions outside runner control are not inferred. Task/run event retention follows Loki; per-run traces follow Tempo. Workflow/config hashes identify changes, not their quality or task difficulty. Raw metadata is available through Loki Explore links."
+        "content": "**Available:** scheduler state, daily launches/caps/cooldowns, run summaries, Codex native telemetry, per-run traces, and task episode/event collection from its rollout.\n\nTask history keeps the latest snapshot per episode within the latest 500 matching log records. Active means no terminal event observed. Each handoff ends an episode; resumed work receives a new Task ID. Review events identify completed verdicts, not CLI exit success. Task Token categories are N/A when usage is incomplete; native counters must not be added to summaries.\n\n**Still pending:** live verification of installed Grok native delivery, model pricing, CI/dispatch live execution health, quality-rate cohorts and alert rollout. Manual actions outside runner control are not inferred. Task/run event retention follows Loki; per-run traces follow Tempo. Workflow/config hashes identify changes, not their quality or task difficulty. Raw metadata is available through Loki Explore links."
       }
     },
     {
@@ -5677,7 +5832,7 @@
       "description": "",
       "gridPos": {
         "x": 0,
-        "y": 168,
+        "y": 183,
         "w": 24,
         "h": 1
       },
@@ -5691,7 +5846,7 @@
       "description": "",
       "gridPos": {
         "x": 0,
-        "y": 169,
+        "y": 184,
         "w": 24,
         "h": 4
       },
@@ -5707,7 +5862,7 @@
       "description": "One row per implementing vendor and the model its dev run used. n = ended episodes. Merged / handoff rates are shares of n. First-round pass uses the first review verdict of each episode (n shown). Review rounds, time and tokens are per merged episode. Tokens exclude cache reads and cover complete runs only; Incomplete runs counts merged-episode runs without complete usage. Post-merge columns use merged PRs whose 14 days after merge have passed (n shown): a merged revert PR, or a `bug`-labelled issue in the same repository that references the PR. Label a regression `bug` and mention the PR for it to count.",
       "gridPos": {
         "x": 0,
-        "y": 173,
+        "y": 188,
         "w": 24,
         "h": 8
       },
@@ -6094,7 +6249,7 @@
       "description": "Ended episodes handed to the owner, by implementing vendor and runner reason code. auto_merge_off and manual_checks are planned handoffs; the rest are abnormal.",
       "gridPos": {
         "x": 0,
-        "y": 181,
+        "y": 196,
         "w": 24,
         "h": 7
       },
@@ -6182,7 +6337,7 @@
       "description": "PR review verdicts in ended episodes, by reviewing vendor. Must-fix items are the numbered entries under the review's \"## Must fix\" heading, recorded from 2026-10-27; reviews without a count are excluded from Must-fix per review (its n is shown). Adopted / rejected comes from the fixer's `## Must fix` answers to that round's review (recorded from 2026-10-27); owner rejections are not counted.",
       "gridPos": {
         "x": 0,
-        "y": 188,
+        "y": 203,
         "w": 24,
         "h": 6
       },
@@ -6405,7 +6560,7 @@
       "description": "Every run that ended in the last 30 days, task or not. Model is what the run's own log reports (Codex: its session rollout; Claude: stream-json init; Grok's model is read from its run log like the others). Token averages are per run with complete usage (n shown). Use with #245 to compare Codex models per role.",
       "gridPos": {
         "x": 0,
-        "y": 194,
+        "y": 209,
         "w": 24,
         "h": 9
       },
@@ -6621,7 +6776,7 @@
       "description": "Requests left in each GitHub rate-limit budget, per App installation (\"none\" is the ambient gh login) and resource, with the limit as a dashed reference line. Reading the rate limit costs no requests. NaN means the probe failed.",
       "gridPos": {
         "x": 0,
-        "y": 203,
+        "y": 218,
         "w": 24,
         "h": 8
       },

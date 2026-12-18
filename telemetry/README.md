@@ -438,6 +438,18 @@ overlapped each bucket; Agent busy fraction shows how much of the bucket was bus
 filters so a filter cannot hide an active agent. Introductory operational notes live in
 the dashboard JSON description rather than a visible text panel.
 
+**Tokens:** `Tokens · last hour`, `Tokens · 24h` and `Tokens · 7d` stay on the
+ledger (`baton_tokens_total`) for every vendor, including Grok, so a window that
+crosses the native rollout still has history. `Token rate by vendor` uses native
+Grok consumption and ledger counters for other vendors. `Token rate by type` does
+the same and keeps the Agent filter. Neither adds Grok's ledger series next to
+native Grok. Native consumption is `(input - cache_read) + output`; the category
+series overlap, so they are not a sum. A missing native Grok sample is a gap: the
+vendor chart shows `native unavailable`, and a type chart whose Agent filter
+includes Grok becomes unavailable instead of a partial total. `Grok token rate by
+model` is that consumption per model. `Grok token rate by type` shows the
+categories, with cache reads on the right axis.
+
 `baton_retrospective_running` samples the independent worker's default
 `STATE/retrospectives/worker.lock`: 1 while checking completed tasks or analyzing one,
 0 when idle. The collector only opens an existing lock and uses nonblocking flock;
