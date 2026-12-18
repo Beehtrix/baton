@@ -10,9 +10,16 @@ import re
 from . import design_findings
 
 SECTION = re.compile(r"^#{2,3}\s+must fix\s*:?\s*$", re.IGNORECASE)
-LINE = re.compile(r"^\s*(?:[-*+]\s+)?(\d+)\s*[.):]\s*(adopted|rejected)\b[\s—–:-]*(.*)$", re.IGNORECASE)
+LINE = re.compile(r"^\s*(?:[-*+]\s+)?(?P<number>\d+)\s*[.):]\s*"
+                  r"(?P<emphasis>\*\*?|__?|)(?P<quote>`?)"
+                  r"(?P<kind>adopted|rejected)(?P=quote)(?P=emphasis)(?!\w)"
+                  r"[\s—–:-]*(?P<rest>.*)$", re.IGNORECASE)
 DESCRIPTION = re.compile(r"pr\s+description", re.IGNORECASE)
 LINE_SUFFIX = re.compile(r"(?::\d+)+(?:[-–]\d+)?$")
+# Quoted text can contain location separators, including the dash before the explanation.
+LOCATION = re.compile(r"(?P<end>\s+[—–]\s+)|(?P<token>(?:`[^`]*`|pr\s+description|[^,;\s])+)", re.IGNORECASE)
+QUOTED_LOCATION = re.compile(r"(\*\*?|__?|)`([^`]+)`\1((?::\d+)+(?:[-–]\d+)?)?$")
+BARE_EMPHASIS = re.compile(r"(\*\*?)(.+)\1$")
 DESIGN_SECTION = "## Open design findings"
 DESIGN_ITEM = re.compile(r"(D\d+\.\d+)\.")
 RULE = ("For every Must fix, either change the PR or reject the point with a reason. Answer it with "
@@ -25,19 +32,30 @@ def answers(reply):
     """{number: [(kind, rest)]} of the `## Must fix` lines of REPLY; a number may repeat."""
     found = {}
     for line in design_findings.section(reply, SECTION) or ():
-        match = LINE.match(re.sub(r"[*`_]", "", line))
+        match = LINE.match(line)
         if match:
-            found.setdefault(int(match[1]), []).append((match[2].lower(), match[3].strip()))
+            rest = match["rest"].strip()
+            found.setdefault(int(match["number"]), []).append((match["kind"].lower(), rest))
     return found
 
 
 def places(rest):
     """The locations an `adopted` line names: [("path", p) | ("description",) | ("task",) | ("checks",)]."""
-    named = re.split(r"\s+[—–]\s+", rest, maxsplit=1)[0]
-    found = [("description",)] * bool(DESCRIPTION.search(named))
-    for token in re.split(r"[,;\s]+", DESCRIPTION.sub(" ", named)):
-        token = token.strip("`'\"")
-        if token.lower() in ("task:", "task"):
+    found = []
+    for match in LOCATION.finditer(rest):
+        if match["end"]:
+            break
+        token = match["token"]
+        quoted = QUOTED_LOCATION.fullmatch(token)
+        if quoted:
+            token = quoted[2] + (quoted[3] or "")
+        else:
+            # Underscores touching a bare path are literal, even at its boundaries.
+            emphasis = BARE_EMPHASIS.fullmatch(token)
+            token = (emphasis[2] if emphasis else token).strip("'\"")
+        if DESCRIPTION.fullmatch(token):
+            found.append(("description",))
+        elif token.lower() in ("task:", "task"):
             found.append(("task",))
         elif token.lower() == "checks":
             found.append(("checks",))
@@ -59,12 +77,10 @@ def evaluate(numbers, reply, *, paths, description, task, checks, unchanged=Fals
             unanswered.append((number, "no answer line"))
         elif len(lines) > 1:
             unanswered.append((number, "answered more than once"))
-        elif lines[0][0] == "rejected":
-            if not lines[0][1]:
-                unanswered.append((number, "rejected with no reason"))
-        elif unchanged:
-            if not lines[0][1]:
-                unanswered.append((number, "adopted with no reason"))
+        elif lines[0][0] == "rejected" or unchanged:
+            kind, reason = lines[0]
+            if not reason.strip("*`_ \t"):
+                unanswered.append((number, f"{kind} with no reason"))
         else:
             adopted = True
             named = places(lines[0][1])
