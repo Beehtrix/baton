@@ -664,11 +664,22 @@ def call_deepseek(cfg, key, snapshot, actions, *, category=None, system=None, lo
     with urllib.request.urlopen(request, timeout=cfg.timeout_seconds) as response:
         data = json.loads(response.read().decode())
     usage = (data.get("usage") or {}) if isinstance(data, dict) else {}
+    finish = "missing"
     try:
-        content = data["choices"][0]["message"]["content"]
-        return json.loads(content), usage
-    except (ValueError, KeyError, IndexError, TypeError) as error:
-        raise MalformedReply(error, usage) from error
+        choice = data["choices"][0]
+        raw_finish = choice.get("finish_reason")
+        if raw_finish is not None:
+            # Only known provider values may enter the journal.
+            finish = raw_finish if raw_finish in (
+                "stop", "length", "content_filter", "tool_calls", "insufficient_system_resource"
+            ) else "unknown"
+        if finish == "length":
+            raise BackendError("truncated reply (finish_reason=length)", usage)
+        if finish not in ("stop", "missing"):
+            raise BackendError(f"incomplete reply (finish_reason={finish})", usage)
+        return json.loads(choice["message"]["content"]), usage
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+        raise BackendError(f"malformed reply: {type(error).__name__} (finish_reason={finish})", usage) from error
 
 
 class BackendError(RuntimeError):
@@ -889,7 +900,12 @@ def attempt_backend(env, cfg, backend, key, key_failure, text, actions, *, categ
             result.observed_only = any(row["case"] != "grounded" for row in answers)
             result.answers = tuple({**row, "text": redact(row["text"], values)[:600]} for row in answers)
         if task and not result.failure and raw_action == task.action:
-            result.profile = task.parse(reply.get("profile"), values)
+            try:
+                result.profile = task.parse(reply.get("profile"), values)
+            except UnicodeEncodeError:
+                result.failure = "malformed reply: profile schema validation: invalid Unicode text"
+            except ValueError as error:
+                result.failure = f"malformed reply: profile schema validation: {redact(str(error), values)[:120]}"
     except urllib.error.HTTPError as error:
         result.failure = f"HTTP {error.code}"
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:

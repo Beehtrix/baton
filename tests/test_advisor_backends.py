@@ -16,8 +16,8 @@ import pytest
 
 from baton import advisor, quota, retrospective_analyst, vendor_policy
 from baton.config import Advisor
-from conftest import in_flight
-from test_advisor import EXCERPT, EXTRA, adv, answer_reply, questions_snapshot  # noqa: F401  (adv is a fixture)
+from conftest import deepseek_envelope, deepseek_requests, in_flight
+from test_advisor import EXCERPT, EXTRA, REAL_CALL, adv, answer_reply, questions_snapshot  # noqa: F401  (adv is a fixture)
 
 CLAUDE_USAGE = {"input_tokens": 100, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 3,
                 "output_tokens": 7}
@@ -395,3 +395,24 @@ def test_a_first_backend_that_dropped_quotes_and_failed_keeps_the_count_in_fallb
     assert record["fallback_from"]["evidence_dropped"] == 1
     assert record["fallback_from"]["evidence_miss"] == "first miss"
     assert "evidence_dropped" not in record and "evidence_miss" not in record
+
+
+def test_http_deepseek_failure_falls_back_once_and_handoff_still_decodes(dual, monkeypatch):
+    monkeypatch.setattr(advisor, "call_deepseek", REAL_CALL)
+    dual.overrides = {"backend_order": ("deepseek", "claude")}
+    handoff = {"action": "handoff", "reason": "needs the owner", "evidence": []}
+    sent = deepseek_requests(monkeypatch, [
+        deepseek_envelope('{"private response text":', dual.usage, "length"),
+        deepseek_envelope(json.dumps(handoff), dual.usage),
+    ], envelopes=True)
+    dual.claude = [ran(claude_rows(handoff))]
+    first = decide(dual, 1)
+    assert first.action == "handoff" and first.backend == "claude" and not first.failure
+    assert len(sent) == len(dual.processes) == 1
+    fallback = dual.records()[0]["fallback_from"]
+    assert fallback["backend"] == "deepseek" and fallback["usage"] == dual.usage
+    assert fallback["failure"] == "truncated reply (finish_reason=length)"
+    second = decide(dual, 2)
+    assert second.action == "handoff" and second.backend == "deepseek" and not second.failure
+    assert second.reason == handoff["reason"] and dual.records()[1]["usage"] == dual.usage
+    assert len(sent) == 2 and len(dual.processes) == 1
