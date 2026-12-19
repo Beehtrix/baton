@@ -14,6 +14,7 @@ from baton import merge, spec
 from baton.common import Deferred
 from conftest import push_other_commit, sh
 from test_spec import (  # noqa: F401  (fixtures)
+    sized,
     ACCEPT, ACCEPTED, CHANGES, HEAD, N, PENDING, VERDICT_BODY, _spec_clock, decision_blockers, is_update, loop,
     merges, resume_pending, reviser, updates, wall_clock,
 )
@@ -558,7 +559,7 @@ def test_the_origin_main_fetch_is_bounded(loop, monkeypatch):
 
 
 def _review(reply, log="/tmp/review.log"):
-    return {**CHANGES, "reply": reply, "log": log}
+    return {**CHANGES, "reply": sized(reply), "log": log}
 
 
 def test_a_review_keeps_the_points_that_quote_a_marker_and_defangs_them(loop):

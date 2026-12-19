@@ -25,7 +25,7 @@ def test_an_accepted_spec_makes_the_issue_ready_and_cleans_up(loop):
     loop.script = [ACCEPT]
     assert loop.run() is True
     [verdict] = loop.gh.posted("<!-- baton-verdict: accept by=")
-    assert verdict.endswith("round 1: accept\n\nall good")   # the SPEC: line is not part of the comment
+    assert verdict.endswith("```\nall good")   # the SPEC: line is not part of the comment
     assert "ready-for-agent" in loop.gh.labels
     assert "needs-triage" not in loop.gh.labels and "ready-for-human" not in loop.gh.labels
     assert not loop.path("spec-paused").exists() and not Path(loop.env["WT_ROOT"], f"spec-{N}").exists()

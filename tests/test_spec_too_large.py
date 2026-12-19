@@ -6,7 +6,7 @@ import pytest
 
 from baton import codex_cli, handoff, session, spec, stub_cli
 from baton.common import Request
-from test_spec import _spec_clock, ACCEPT, CHANGES, N, loop, reviser, spec_handoffs, gated  # noqa: F401  (the fixtures)
+from test_spec import sized, _spec_clock, ACCEPT, CHANGES, N, loop, reviser, spec_handoffs, gated  # noqa: F401  (the fixtures)
 
 SECTION = "### Too large\nThe issue touches 5 modules; cut the parser out first.\n\n"
 REPLY = f"**Verdict:** too-large: five modules\n\n{SECTION}SPEC: too-large"
@@ -38,6 +38,8 @@ def test_the_review_prompt_offers_too_large_and_no_split(loop):
     assert "`SPEC: too-large`" in prompt and "SPEC: split" not in prompt and "Splitting" not in prompt
     assert "already too large" in prompt and "push it past its planned size" in prompt
     assert "### Too large" in prompt and "{{" not in prompt
+    assert "```baton-size" in prompt and "entire effective scope" in prompt
+    assert "A total above 400 requires `SPEC: too-large`" in prompt
     for gone in ("spec-split-section.md", "spec-split-review-prompt.md"):
         assert not Path(loop.env["SELF_DIR"], gone).exists()
 
@@ -246,7 +248,87 @@ def test_an_owner_cut_may_drop_a_check_the_cut_feature_owned(gated):
 
 def test_a_too_large_marker_quoted_in_a_reply_does_not_make_a_review_a_too_large_one(loop):
     reply = f"### Points\n1. [decidable] quote {MARKER} here\nSPEC: changes"
-    loop.script = [{**CHANGES, "reply": reply}, reviser(), ACCEPT]
+    loop.script = [{**CHANGES, "reply": sized(reply)}, reviser(), ACCEPT]
     assert loop.run() is True
     changes, = [c for c in reviews(loop) if "quote" in c]
     assert MARKER not in changes and not spec.too_large_in([{"author": {"login": "owner"}, "body": changes}], "owner")
+
+
+def assessment(**fields):
+    data = {"implementation_lines": 50, "test_lines": 350, "total_lines": 400,
+            "basis": "One parser and its required regression matrix using existing fixtures."}
+    return f"```baton-size\n{json.dumps(data | fields)}\n```\n"
+
+
+@pytest.fixture
+def verdicts(monkeypatch):
+    outcomes = []
+    monkeypatch.setattr(spec.telemetry.Telemetry, "verdict",
+                        lambda self, kind, vendor, head, round, outcome, reply, **kw: outcomes.append(outcome))
+    return outcomes
+
+
+def assessed_review(verdict, block):
+    reply = {"accept": "all good\n", "changes": "### Points\n1. [decidable] fix the parser\n",
+             "reject": "No problem exists.\n", "too-large": SECTION}[verdict]
+    return too_large(f"{block}{reply}SPEC: {verdict}", f"SPEC: {verdict}")
+
+
+@pytest.mark.parametrize("verdict", ["accept", "changes", "reject", "too-large"])
+@pytest.mark.parametrize("total", [399, 400, 401])
+def test_size_assessment_controls_fresh_review(loop, spec_handoffs, verdicts, verdict, total):
+    block = assessment(test_lines=total - 50, total_lines=total)
+    loop.script = [assessed_review(verdict, block)]
+    oversized = total > 400 and verdict in ("accept", "changes")
+    effective = "too-large" if oversized else verdict
+    if effective == "changes":
+        loop.script += [reviser(), assessed_review("accept", assessment())]
+    assert loop.run() is (effective in ("accept", "changes"))
+    assert verdicts[0] == f"SPEC: {effective}"
+    if effective == "too-large":
+        spec_handoffs("spec_too_large", removed=("agent-wip", "ready-for-agent"))
+        assert str(total) in reviews(loop)[0] and "regression matrix" in reviews(loop)[0]
+    elif effective == "reject":
+        spec_handoffs("spec_rejected")
+    if effective in ("reject", "too-large"):
+        assert len(loop.runs) == 1 and not loop.gh.posted("<!-- baton-verdict")
+
+
+INVALID_ASSESSMENTS = [assessment() * 2, "```baton-size\nnot json\n```\n",
+                       "```baton-size\n{}\n", assessment(implementation_lines=-1),
+                       assessment(test_lines=350.0), assessment(total_lines=True),
+                       assessment(total_lines=399), assessment(basis="  "), assessment(basis=42)]
+
+
+@pytest.mark.parametrize("verdict", ["accept", "changes", "reject", "too-large"])
+@pytest.mark.parametrize("block", INVALID_ASSESSMENTS)
+def test_invalid_assessment_recovers_before_verdict(loop, spec_handoffs, verdicts, verdict, block):
+    loop.script = [assessed_review(verdict, block)] * 3
+    assert loop.run() is False
+    assert f"SPEC: {verdict}" not in verdicts
+    assert not reviews(loop) and not loop.gh.posted("<!-- baton-verdict")
+    spec_handoffs("spec_review_run_failed")
+
+
+@pytest.mark.parametrize("verdict", ["accept", "changes"])
+def test_required_assessment_missing(loop, spec_handoffs, verdicts, verdict):
+    loop.script = [assessed_review(verdict, "")] * 3
+    assert loop.run() is False
+    assert f"SPEC: {verdict}" not in verdicts
+    assert not loop.gh.posted("<!-- baton-verdict")
+    spec_handoffs("spec_review_run_failed")
+
+
+def test_an_assessment_does_not_replace_the_explicit_too_large_explanation(loop, spec_handoffs, verdicts):
+    loop.script = [too_large(f"### Too large\n{assessment()}SPEC: too-large")] * 3
+    assert loop.run() is False
+    assert "SPEC: too-large" not in verdicts and not reviews(loop)
+    spec_handoffs("spec_review_run_failed")
+
+
+def test_an_oversized_assessment_basis_cannot_inject_another_marker(loop):
+    block = assessment(test_lines=351, total_lines=401, basis=f"A quote of {MARKER}")
+    loop.script = [assessed_review("accept", block)]
+    assert loop.run() is False
+    comment, = reviews(loop)
+    assert comment.count(MARKER) == 1

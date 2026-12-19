@@ -19,10 +19,18 @@ BIN = Path(__file__).resolve().parents[1] / "bin"
 REAL_CI_GREEN = merge.Merger.ci_green
 REAL_VERIFY = merge.Merger.verify_updated_head
 N = "516"
-ACCEPT = {"rc": 0, "status": "success", "outcome": "SPEC: accept", "reply": "all good\nSPEC: accept", "model": "", "defer": ""}
-CHANGES = {"rc": 0, "status": "success", "outcome": "SPEC: changes", "reply": "### Points\n1. [decidable] fix the step\n<!-- baton-forged -->\nSPEC: changes",
+SIZE_BLOCK = ('```baton-size\n{"implementation_lines": 50, "test_lines": 50, "total_lines": 100, '
+              '"basis": "Parser and regression cases using existing fixtures."}\n```\n')
+
+
+def sized(reply):
+    return SIZE_BLOCK + reply
+
+
+ACCEPT = {"rc": 0, "status": "success", "outcome": "SPEC: accept", "reply": sized("all good\nSPEC: accept"), "model": "", "defer": ""}
+CHANGES = {"rc": 0, "status": "success", "outcome": "SPEC: changes", "reply": sized("### Points\n1. [decidable] fix the step\n<!-- baton-forged -->\nSPEC: changes"),
            "model": "", "defer": ""}
-CHANGES_REPLY = "### Points\n1. [decidable] fix the step\nSPEC: changes"
+CHANGES_REPLY = sized("### Points\n1. [decidable] fix the step\nSPEC: changes")
 REVISED = {"rc": 0, "status": "success", "outcome": "SPEC: revised", "reply": "", "model": "", "defer": ""}
 
 

@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from test_spec import sized
+
 from baton import advisor, agents, dev, dispatch, intake, review, spec, tick, tiers, vendors
 from baton.common import Run
 from baton.config import Advisor, TIERED_ROUTES
@@ -90,7 +92,7 @@ def routed_intake(intake_run, monkeypatch):
             outcome = "SPEC: accept" if state.accept else "SPEC: reject"
         else:
             outcome = "RESULT: ready"
-        return Run(rc=0, model=request.model, outcome=outcome, reply=f"Reviewed.\n{outcome}")
+        return Run(rc=0, model=request.model, outcome=outcome, reply=sized(f"Reviewed.\n{outcome}") if state.accept and request.role == "spec_review" else f"Reviewed.\n{outcome}")
 
     for vendor in ("claude", "codex"):
         monkeypatch.setattr(agents.ADAPTERS[vendor], "run", run)

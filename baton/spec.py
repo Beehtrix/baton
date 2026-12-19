@@ -360,6 +360,33 @@ def too_large_reply_valid(raw):
     return any(line.strip() and not VERDICT_LINE.match(line.lstrip()) for line in lines or ())
 
 
+SIZE_TAG = re.compile(r"^[ \t]*```baton-size\b[^\n]*", re.M)
+SIZE_BLOCK = re.compile(r"^[ \t]*```baton-size[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.M | re.S)
+SIZE_LIMIT = 400
+
+
+def size_assessment(raw, *, required):
+    """Read the fresh review's assessment, raising ValueError for an invalid contract."""
+    tags = SIZE_TAG.findall(raw)
+    if not tags and not required:
+        return None
+    blocks = SIZE_BLOCK.findall(raw)
+    if len(tags) != 1 or len(blocks) != 1:
+        raise ValueError("expected exactly one baton-size block")
+    data = json.loads(blocks[0])
+    if not isinstance(data, dict):
+        raise ValueError("expected a size assessment object")
+    fields = [data.get(key) for key in ("implementation_lines", "test_lines", "total_lines")]
+    if any(type(value) is not int or value < 0 for value in fields):
+        raise ValueError("size fields must be non-negative integers")
+    implementation, tests, total = fields
+    if total != implementation + tests:
+        raise ValueError("size total must equal implementation plus tests")
+    if not isinstance(data.get("basis"), str) or not data["basis"].strip():
+        raise ValueError("size assessment needs a basis")
+    return data
+
+
 def role_from(listed, env):
     """Vendor-pool role for ISSUE given an already-fetched comment list."""
     env = session.resolve(env)
@@ -1869,10 +1896,21 @@ class Spec:
                                        author_vendor=avoid_author, author_model="" if stale else marker_model)
             reply = reply_text(out["reply"])
             review_header = f"<!-- baton-spec-review round={round} by={reviewer}{model_suffix(model)} -->"
+            required = outcome.startswith(("SPEC: accept", "SPEC: changes"))
+            if required or outcome.startswith(("SPEC: reject", TOO_LARGE_VERDICT)):
+                try:
+                    assessment = size_assessment(out["reply"] or "", required=required)
+                except ValueError as error:
+                    outcome = f"RESULT: failed {reviewer}'s size assessment is invalid: {error} (log {out['log']})"
+                else:
+                    if outcome.startswith(TOO_LARGE_VERDICT) and not too_large_reply_valid(SIZE_BLOCK.sub("", out["reply"] or "")):
+                        outcome = f"RESULT: failed {reviewer}'s too-large review is malformed (log {out['log']})"
+                    elif required and assessment["total_lines"] > SIZE_LIMIT:
+                        outcome = TOO_LARGE_VERDICT
+                        reply = (f"### Too large\nEstimated {assessment['total_lines']} changed lines "
+                                 f"(planning limit {SIZE_LIMIT}). {defang_markers(assessment['basis'])}\n\n{reply}")
             self.hooks.verdict("spec_review", reviewer, head, round, outcome, out["reply"] or "",
                                author_agent=telemetry_author)
-            if outcome.startswith(TOO_LARGE_VERDICT) and not too_large_reply_valid(out["reply"]):
-                outcome = f"RESULT: failed {reviewer}'s too-large review is malformed (log {out['log']})"
             if outcome.startswith(TOO_LARGE_VERDICT):
                 recovery.clear(self.env, self.issue, self.issue)
                 self.save_last_marker(marker_vendor, marker_model)

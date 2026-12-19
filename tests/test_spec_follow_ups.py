@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from baton import dev, spec
-from test_spec import ACCEPT, CHANGES, N, loop, reviser  # noqa: F401  (the fixtures)
+from test_spec import sized, ACCEPT, CHANGES, N, loop, reviser  # noqa: F401  (the fixtures)
 
 FOLLOW_UP = "- [bug] two ticks race on the record — baton/tiers.py:40, the second write wins"
 DIFF_ONLY = "Then review only the text the reviser changed"
@@ -16,7 +16,7 @@ def flat(run):
 
 def review(outcome, points="none"):
     reply = f"**Verdict:** {outcome}\n\n### Points\n{points}\n\n### Follow-ups\n{FOLLOW_UP}\n\nSPEC: {outcome}"
-    return {"rc": 0, "status": "success", "outcome": f"SPEC: {outcome}", "reply": reply, "model": "", "defer": ""}
+    return {"rc": 0, "status": "success", "outcome": f"SPEC: {outcome}", "reply": sized(reply), "model": "", "defer": ""}
 
 
 def test_round_one_gets_the_threshold_and_a_follow_up_review_also_reviews_only_the_diff(loop):
