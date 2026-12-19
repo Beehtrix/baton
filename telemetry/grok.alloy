@@ -1,0 +1,142 @@
+// Grok native token metrics only. The CLI exports no logs or traces.
+// Native delta sums are independent increments. Strip identity before summing
+// them into a bounded collector-owned host counter.
+declare "baton_grok_ingest" {
+	argument "listen_address" { }
+	// host.name on every record; one value per collector.
+	argument "host_name" { }
+
+	argument "metrics_output" { }
+
+	otelcol.receiver.otlp "grok" {
+		http {
+			endpoint = argument.listen_address.value
+		}
+
+		output {
+			metrics = [otelcol.processor.filter.metrics.input]
+		}
+	}
+
+	// Accept only the verified native delta format and reviewed labels.
+	otelcol.processor.filter "metrics" {
+		error_mode = "propagate"
+
+		metrics {
+			metric    = [`not IsMatch(name, "^grok_code[.]token[.]usage$")`]
+			datapoint = [
+				`metric.type != METRIC_DATA_TYPE_SUM`,
+				`metric.is_monotonic != true`,
+				`metric.aggregation_temporality != AGGREGATION_TEMPORALITY_DELTA`,
+				`attributes["type"] == nil or not (IsString(attributes["type"]) and IsMatch(attributes["type"], "^(input|output|cache_read|reasoning|cache_creation)$"))`,
+				`attributes["model"] == nil or not (IsString(attributes["model"]) and IsMatch(attributes["model"], "^(grok-4[.]7|grok-4[.]6-build)$"))`,
+			]
+		}
+
+		output {
+			metrics = [otelcol.processor.transform.sanitize.input]
+		}
+	}
+
+	// Normalize identities and timestamps before batching. No private identity
+	// enters even a transient batch, and equal resource/scope metadata can merge.
+	otelcol.processor.transform "sanitize" {
+		error_mode = "propagate"
+
+		metric_statements {
+			context    = "datapoint"
+			statements = [
+				`keep_keys(attributes, ["model", "type"])`,
+				`set(exemplars, nil)`,
+				`set(start_time, Time("2020-01-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ"))`,
+				`set(time, Time("2020-01-01T00:00:01Z", "%Y-%m-%dT%H:%M:%SZ"))`,
+			]
+		}
+
+		metric_statements {
+			context    = "metric"
+			statements = [
+				`set(description, "")`,
+				`set(unit, "")`,
+			]
+		}
+
+		metric_statements {
+			context    = "resource"
+			statements = [
+				`keep_keys(attributes, [])`,
+				`set(schema_url, "")`,
+				`set(dropped_attributes_count, 0)`,
+				`set(attributes["service.name"], "grok-cli")`,
+				`set(attributes["host.name"], "` + argument.host_name.value + `")`,
+				`set(attributes["agent"], "grok")`,
+			]
+		}
+
+		metric_statements {
+			context    = "scope"
+			statements = [
+				`keep_keys(attributes, [])`,
+				`set(schema_url, "")`,
+				`set(dropped_attributes_count, 0)`,
+				`set(name, "baton.grok.metadata")`,
+				`set(version, "1")`,
+			]
+		}
+
+		output {
+			metrics = [otelcol.processor.batch.grok.input]
+		}
+	}
+
+	// Serialize concurrent deliveries and compact identical resource/scope/metric
+	// groups before reducing points. Otherwise separate requests stamped with
+	// nearly equal times can collide at Prometheus's millisecond resolution.
+	otelcol.processor.batch "grok" {
+		timeout             = "100ms"
+		send_batch_size     = 2048
+		send_batch_max_size = 2048
+
+		output {
+			metrics = [otelcol.processor.groupbyattrs.grok.input]
+		}
+	}
+
+	otelcol.processor.groupbyattrs "grok" {
+		keys = []
+
+		output {
+			metrics = [otelcol.processor.transform.combine.input]
+		}
+	}
+
+	otelcol.processor.transform "combine" {
+		error_mode = "propagate"
+
+		metric_statements {
+			context    = "metric"
+			statements = [`aggregate_on_attributes("sum", ["model", "type"])`]
+		}
+
+		metric_statements {
+			context    = "datapoint"
+			statements = [`set(time, Now())`]
+		}
+
+		output {
+			metrics = [otelcol.processor.deltatocumulative.grok.input]
+		}
+	}
+
+	// One collector-owned cumulative per host, model and type. A restart resets it;
+	// rate() treats that as a counter reset. Only 2 models x 5 types are
+	// admitted, and idle streams expire after 24h.
+	otelcol.processor.deltatocumulative "grok" {
+		max_stale   = "24h"
+		max_streams = 10
+
+		output {
+			metrics = argument.metrics_output.value
+		}
+	}
+}

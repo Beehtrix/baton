@@ -38,6 +38,8 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/alloy-unzipped/alloy-linux-amd64" "$RUNNER_TEMP/alloy-bin/alloy"
           rm -rf alloy-linux-amd64.zip "$RUNNER_TEMP/alloy-unzipped"
           echo "$RUNNER_TEMP/alloy-bin" >> "$GITHUB_PATH"
+      - name: Install metric test dependencies
+        run: sudo apt-get update && sudo apt-get install -y prometheus libsnappy1v5
       - name: Tests
         run: uv run --frozen pytest -q --durations=30
 
