@@ -34,6 +34,7 @@ def verdict(round=1):
 def history(loop, tmp_path, *, how="merge", survives=False):
     """The enx#1235 shape, made in the owner's own clone so the runner has to fetch it: the PR is accepted
     at A, main gains another issue's edit of the same ADR file, and the owner resolves into B and merges M."""
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     origin, owner = tmp_path / "origin.git", tmp_path / "owner"
     sh(tmp_path, "git", "clone", "-q", str(origin), str(owner))
     sh(origin, "git", "config", "uploadpack.allowAnySHA1InWant", "true")

@@ -24,7 +24,7 @@ from uuid import uuid4
 from . import advisor, agents, names, notify, pr_contract, recovery, recovery_step, statefile
 from . import episode as episode_block   # `episode` is a perform() parameter
 from . import pr as pr_helpers
-from .common import MODEL_FIELD, parse_role_header
+from .common import MODEL_FIELD, bot_login_of, parse_role_header, runner_authored
 from .quota import atomic_json
 
 HANDOFF = advisor.HANDOFF
@@ -161,6 +161,7 @@ REASONS = {
     "manual_checks": Reason(4, "direct"),
     "spec_rejected": Reason(4, "direct"),
     "spec_too_large": Reason(4, "direct"),
+    "spec_growth": Reason(4, "direct"),
     "spec_adr_closed": Reason(4, "direct"),
     "spec_adr_head_moved": Reason(4, "direct"),
     "fix_needs_info": Reason(4, "direct"),
@@ -1019,6 +1020,13 @@ def _post_reason(env, reason, entry, *, kind, number, why, decision, head="", un
     return posted
 
 
+def post_spec_growth(env, number, revision, detail):
+    """The scope handoff binds its explanation to the revision that exceeded the limit."""
+    body = (f"{marker_line('spec_growth')}\n<!-- baton-spec-growth round={revision} -->\n\n"
+            f"{_sanitize(env, detail)}")
+    return post_body(env, number, body, kind="issue", anywhere=True)
+
+
 def post_body(env, number, body, *, kind="pr", anywhere=False):
     """Post BODY as the runner's comment on NUMBER and confirm it landed. True when it is up (already
     the last comment, or with ANYWHERE any comment of the runner's, counts), False when the history
@@ -1027,11 +1035,15 @@ def post_body(env, number, body, *, kind="pr", anywhere=False):
     if history is None:
         notify.log(f"#{number}: could not read the comments, so no hand-off comment was posted{pr_helpers.why(result)}")
         return False
-    expected = (env.repo.owner, body)
+    bot = bot_login_of(env)
+
+    def matches(fields):
+        return fields is not None and runner_authored(fields[0], env.repo.owner, bot) and fields[1] == body
+
     if anywhere:
-        if any(_comment_author_body(comment) == expected for comment in history):
+        if any(matches(_comment_author_body(comment)) for comment in history):
             return True
-    elif history and _comment_author_body(history[-1]) == expected:
+    elif history and matches(_comment_author_body(history[-1])):
         return True
 
     def reconcile():
@@ -1053,7 +1065,7 @@ def post_body(env, number, body, *, kind="pr", anywhere=False):
             fields = _comment_author_body(comment)
             if fields is None:
                 return "failed"
-            if fields == expected:
+            if matches(fields):
                 return "landed"
         return "absent"
 
@@ -1085,7 +1097,7 @@ def _finish(env, reason, entry, *, kind, number, title, text, hooks, remove, ite
     finishing_push = (kind == "pr" and reason in ("fix_run_failed", "fix_needs_info", "fix_checks_refresh_failed")
                       and Path(env.dirs.state, f"fix-push-waiting-{number}").exists())
     # The confirmed spec review is the continuation until the label swap hands the issue to the owner.
-    finishing_spec_review = reason == "spec_too_large"
+    finishing_spec_review = reason in ("spec_too_large", "spec_growth")
     if kind == "pr":
         # Written before the continuation goes: the PR is never both unlabelled and checkpoint-free (#265).
         _write_ready_pending(env, number)

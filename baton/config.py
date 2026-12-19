@@ -57,6 +57,7 @@ class Scheduling:
     max_spec_rounds: int
     # Tick children `python -m baton serve` runs at once, across all repositories (ADR 0011).
     max_parallel: int = 1
+    max_spec_growth: float = 2.0
 
 
 Pairs = tuple[tuple[str, str], ...]
@@ -528,8 +529,11 @@ def _section(name, cls, data, directory, home):
                 raise ConfigError(f"{label}: expected a nonempty path")
             value = _path(value, directory, home)
         elif typ is float:
-            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-                raise ConfigError(f"{label}: expected a positive finite number")
+            allow_zero = label == "scheduling.max_spec_growth"
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value < 0 or (value == 0 and not allow_zero)):
+                bound = "non-negative" if allow_zero else "positive"
+                raise ConfigError(f"{label}: expected a {bound} finite number")
             if name == "quota" and value > 1:
                 raise ConfigError(f"{label}: expected a fraction at most 1")
             value = float(value)

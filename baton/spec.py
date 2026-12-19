@@ -33,7 +33,7 @@ import subprocess
 import sys
 import time
 
-from . import advisor, agents, checks as check_section, closing_check, design_findings, dispatch, e2e_gate, eligibility, fix, inherit, handoff as owner_handoff, hooks as telemetry, merge, names, notify, pick, pr as pr_helpers, prompts, recovery, review, runner_log, scratch, tiers, vendors
+from . import advisor, agents, checks as check_section, closing_check, design_findings, dispatch, e2e_gate, eligibility, fix, inherit, handoff as owner_handoff, hooks as telemetry, md, merge, names, notify, pick, pr as pr_helpers, prompts, recovery, review, runner_log, scratch, statefile, tiers, vendors
 from .common import (ADR_CITATION, MODEL_FIELD, bot_login_of, runner_authored, trusted_comment, Deferred, PROFILE_MARKER, TOO_LARGE_VERDICT, child_env, format_author_marker, git,
                      last_line, marker_vendor as resolve_marker_vendor, MARKER_VENDOR, parse_author_marker, permission_denials, push, push_transient,
                      defang_markers, defang_value, format_spec_body_marker, model_suffix, rebuild_body_metadata)
@@ -346,6 +346,44 @@ def too_large_in(listed, owner, bot=""):
     return kind == "review" and body.split("\n")[1:2] == [TOO_LARGE_MARKER]
 
 
+GROWTH_MARKER = owner_handoff.marker_line("spec_growth")
+
+
+def growth_record(listed, owner, bot=""):
+    """A handoff bound to the latest trusted revision reply."""
+    revision, found = None, None
+    for body in runner_bodies_from(listed, owner, bot):
+        if match := STATE_RE.match(body):
+            revision = int(match["r"]) if match["k"] == "reply" and not match["h"] else None
+            found = None
+        elif revision is not None and body.splitlines()[:2] == [
+                GROWTH_MARKER, f"<!-- baton-spec-growth round={revision} -->"]:
+            found = body
+    return found
+
+
+def scope_requeued(listed, owner, bot=""):
+    return too_large_in(listed, owner, bot) or bool(growth_record(listed, owner, bot))
+
+
+def scope_text(body):
+    return "\n".join(line for line in body.split("\n")
+                     if not re.fullmatch(r"\s*(?:<!--(?:(?!-->).)*-->\s*)+", line))
+
+
+def scope_growth(baseline, current, factor):
+    baseline, current = scope_text(baseline), scope_text(current)
+    touches = len(md.items(md.section("Touches", current)))
+    limit = len(baseline) * factor
+    if len(current) <= limit and touches <= 3:
+        return ""
+    headings = lambda body: set(re.findall(r"^#{1,6} +(.+)$", body, re.M))
+    added = ", ".join(sorted(headings(current) - headings(baseline))) or "none"
+    return (f"Scope grew from {len(baseline)} to {len(current)} characters (limit {limit:g}, "
+            f"{factor:g}x); Touches has {touches} entries (limit 3). Added headings: {added}. "
+            "Cut the scope and label it again.")
+
+
 TOO_LARGE_HEADING = re.compile(r"###\s+too large", re.IGNORECASE)
 
 
@@ -393,7 +431,7 @@ def role_from(listed, env):
     bot = bot_login_of(env)
     if pending_accept_in(listed, env.owner, bot) or plan_from(listed, env.owner, bot):
         return "dev"
-    if too_large_in(listed, env.owner, bot):
+    if scope_requeued(listed, env.owner, bot):
         return "spec_reviewer"   # the owner cut the scope: the next step is a fresh review, not a revision
     return pending_role(state_from(listed, env.owner, bot)[0])
 
@@ -727,7 +765,7 @@ class Spec:
     # --- small steps ---
     def handoff(self, why, reason="spec_review_run_failed", *, snapshot="", revalidate=None, observed_actions=None,
                 transient=False, continuation=None, resume=False, grant_round="", before_labels=None,
-                fields=None, remove=("agent-wip",)):
+                fields=None, remove=("agent-wip",), on_labels=None):
         """The owner takes over, or a category-1 read defers (#125, #151)."""
         if reason == owner_handoff.SPEC_ADR_MERGE:
             why += (" To continue, resolve and merge the ADR PR, then remove ready-for-human: that is enough, "
@@ -740,6 +778,8 @@ class Spec:
                 message[0] += (" Swapping agent-wip for ready-for-human failed too, so the issue still looks "
                                f"in progress: fix its labels by hand.{pr_helpers.why(swapped)}")
                 notify.log(f"#{self.issue}: handoff label swap failed{pr_helpers.why(swapped)}")
+            if on_labels:
+                on_labels(swapped)
 
         return owner_handoff.perform(
             self.env, reason, kind="issue", number=self.issue, remove=remove,
@@ -1496,8 +1536,14 @@ class Spec:
                 if outcome != "answered":
                     owner_handoff.clear_retry(self.env, n, reason)
                 return outcome
-            owner_handoff.clear_retry(self.env, n, reason)
-            return "revised"
+            # Keep the confirmed revision until the next review has checked cumulative scope.
+            # A failed fresh read has its own durable retry budget and owns the continuation.
+            try:
+                self.fresh_payload = self.issue_payload()
+            except Deferred:
+                owner_handoff.clear_retry(self.env, n, reason)
+                raise
+            return "revised" if self.fresh_payload is not None else "stop"
 
         def reconcile(*, sending=False):
             nonlocal status
@@ -1604,7 +1650,7 @@ class Spec:
         vendors.record_author(self.state, self.pr, vendor)
 
     def finish(self):
-        for name in ("spec-paused", "spec-base", "spec-body", "spec-owner-body", "spec-last-marker"):
+        for name in ("spec-paused", "spec-base", "spec-body", "spec-owner-body", "spec-last-marker", "spec-growth-cut", "spec-growth-pending"):
             self.path(name).unlink(missing_ok=True)
 
     def last_seen_marker(self):
@@ -1654,7 +1700,26 @@ class Spec:
         REPLACE: the owner has cut a too-large issue, so the cut body is the new baseline."""
         if self.path("spec-owner-body").is_file() and not replace:
             return
-        self.path("spec-owner-body").write_text(body)
+        statefile.replace(self.path("spec-owner-body"), body)
+
+    def keep_growth_cut(self, body, round):
+        """Bind the cut body before replacing the baseline, so a replay uses the same owner cut."""
+        path = self.path("spec-growth-cut")
+        try:
+            saved = json.loads(path.read_text()) if path.exists() else None
+            if saved is not None and (type(saved["round"]) is not int or not isinstance(saved["body"], str)
+                                      or type(saved["applied"]) is not bool):
+                raise ValueError("invalid growth cut")
+            if saved is None or saved["round"] != round:
+                saved = {"round": round, "body": body, "applied": False}
+                atomic_json(path, saved)
+            if not saved["applied"]:
+                self.keep_owner_body(saved["body"], replace=True)
+                atomic_json(path, {**saved, "applied": True})
+        except (OSError, ValueError, KeyError, TypeError):
+            self.handoff("Could not save the owner scope cut.", "spec_comments_read_failed")
+            return False
+        return True
 
     def accept_problems(self):
         """What the issue body as revised breaks, one point per line; empty when an accept may
@@ -1837,12 +1902,72 @@ class Spec:
             notify.log(f"#{n}: could not post the advisor adoption comment{pr_helpers.why(posted)}")
         self.fresh_payload = None   # a resumed post's cached read predates the comment
 
+    def stop_growth(self, detail, revision, inputs):
+        """Persist intent before posting; the pending record survives a failed label swap."""
+        pending = self.path("spec-growth-pending")
+        atomic_json(pending, {"round": revision, "detail": detail, "body": self.body_key(inputs["body"])})
+        env = self.env
+
+        def explain():
+            if growth_record(inputs["comments"], env.owner, bot_login_of(env)):
+                return
+            if not owner_handoff.post_spec_growth(env, self.issue, revision, defang_markers(detail)):
+                raise Deferred("handoff-retry", "spec_growth", lends_slot=False)
+
+        def finish(swapped):
+            if swapped.returncode != 0:
+                raise Deferred("handoff-retry", "spec_growth", lends_slot=False)
+            pending.unlink(missing_ok=True)
+
+        self.handoff(detail, "spec_growth", remove=("agent-wip", "ready-for-agent"),
+                     before_labels=explain, on_labels=finish)
+        return "stop"
+
+    def reconcile_growth(self, inputs):
+        """Complete a started handoff before replaying its confirmed revision reply."""
+        pending = self.path("spec-growth-pending")
+        try:
+            saved = json.loads(pending.read_text())
+            if (type(saved["round"]) is not int or not isinstance(saved["detail"], str)
+                    or not isinstance(saved["body"], str)):
+                raise ValueError("invalid growth record")
+        except (OSError, ValueError, KeyError, TypeError):
+            self.handoff("Could not read the saved scope growth handoff.", "spec_comments_read_failed")
+            return False
+        listed, env = inputs["comments"], self.env
+        kind, round = state_from(listed, env.owner, bot_login_of(env))
+        if saved["round"] == round and kind == "reply":
+            growth = growth_record(listed, env.owner, bot_login_of(env))
+            labels = {label["name"] for label in inputs["labels"]}
+            paused = "ready-for-human" in labels and not {"agent-wip", "ready-for-agent"} & labels
+            cut = ("ready-for-agent" in labels and "agent-wip" not in labels
+                   and self.body_key(inputs["body"]) != saved["body"])
+            if not growth or not (paused or cut):
+                self.stop_growth(saved["detail"], round, inputs)
+                return False
+            owner_handoff.clear_episode(env, self.issue)
+            recovery.clear_episode(env, self.issue)
+            pending.unlink(missing_ok=True)
+            return not paused
+        pending.unlink(missing_ok=True)
+        return True
+
     def review_round(self, round, max_rounds, context, inputs):
         """"accept", "changes" or "stop" (the owner or a failure took over)."""
         self.env = tiers.carry(self.env, "spec_review", self.issue)
         n, wt, env = self.issue, self.wt, self.env
         listed, issue_body = inputs["comments"], inputs["body"]
-        requeued = too_large_in(listed, env.owner, bot_login_of(env))
+        requeued = scope_requeued(listed, env.owner, bot_login_of(env))
+        factor = env.config.scheduling.max_spec_growth
+        if round > 1 and factor and not self.moved:
+            try:
+                baseline = self.path("spec-owner-body").read_text()
+            except (OSError, UnicodeError):
+                self.handoff("Could not read the saved owner scope baseline.", "spec_comments_read_failed")
+                return "stop"
+            if not requeued and (detail := scope_growth(baseline, issue_body, factor)):
+                return self.stop_growth(detail, round - 1, inputs)
+        owner_handoff.clear_retry(env, n, owner_handoff.SPEC_REPLY_POST)
         fresh_review = round == 1 or requeued
         adr_note = "No ADR has been revised yet."
         if git(wt, "rev-list", "origin/main..HEAD"):
@@ -3120,6 +3245,10 @@ class Spec:
             # The saved merge owns the continuation: no reviewer, no worker, no vendor.
             owner_handoff.clear_retry(env, n, owner_handoff.SPEC_PENDING_ACCEPT_POST)
             return self.resume_pending_accept(merge_wait["continuation"], issue_payload, merge_replay=True)
+        if self.path("spec-growth-pending").exists():
+            issue_payload = self.issue_payload()
+            if issue_payload is None or not self.reconcile_growth(issue_payload):
+                return False
         resume_post = self.waiting_comment_post() if answer_intent is None else None
         if resume_post == "unreadable":
             return False
@@ -3261,9 +3390,16 @@ class Spec:
                                "issue_body": issue_payload["body"], "adr_head": pending["head"]}
                     return self.resume_pending_accept(binding, issue_payload)
                 kind, round = state_from(listed, env.owner, bot_login_of(env))
-                if kind == "review" and too_large_in(listed, env.owner, bot_login_of(env)):
+                growth = growth_record(listed, env.owner, bot_login_of(env))
+                if growth and any(label["name"] == "ready-for-human" for label in issue_payload["labels"]):
+                    return False
+                if scope_requeued(listed, env.owner, bot_login_of(env)):
                     step, round = "review", round + 1   # the owner cut a too-large issue
-                    self.keep_owner_body(issue_payload["body"], replace=True)
+                    if growth:
+                        if not self.keep_growth_cut(issue_payload["body"], round):
+                            return False
+                    else:
+                        self.keep_owner_body(issue_payload["body"], replace=True)
                 elif pending_role(kind) == "reviser":
                     step = "revise"   # the reviewer asked for changes, or the owner answered
                 elif kind == "reply":
@@ -3342,7 +3478,7 @@ class Spec:
                     return False
                 answer_intent = None
                 step, round = "review", round + 1
-            issue_payload = self.issue_payload()
+            issue_payload, self.fresh_payload = self.fresh_payload or self.issue_payload(), None
             if issue_payload is None:
                 return False
         return False

@@ -1077,6 +1077,7 @@ def test_a_paused_revision_resumes_with_its_commits(loop):
 ])
 def test_codex_after_codex_accepts_and_labels_the_reported_model(loop, monkeypatch, reported, mode):
     monkeypatch.setattr(spec.Spec, "pick", lambda self, role, candidates, last_vendor, other_model, **_: "codex")
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     loop.gh.comments.append({"author": {"login": "owner"}, "body": "<!-- baton-spec-reply round=1 by=codex -->\nx"})
     Path(loop.env["LOGS"], "runner.log").write_text(
         f"2026-10-27 10:00:00 [owner/app] end issue-{N}-spec-reply-1 rc=0 SPEC: revised model=gpt-a\n")
@@ -1089,6 +1090,7 @@ def test_codex_after_codex_accepts_and_labels_the_reported_model(loop, monkeypat
 
 def test_a_quota_in_a_revision_publishes_no_reply_and_no_handoff_and_the_retry_resumes_it(loop):
     """Ported from tests/cooldown.sh: the comments are the checkpoint."""
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     loop.gh.comments.append({"author": {"login": "owner"}, "body": "<!-- baton-spec-review round=2 by=codex -->\nx"})
     loop.script = [{"rc": 75, "status": "quota", "outcome": "", "reply": None, "model": "", "defer": "quota exhausted"}]
     with pytest.raises(Deferred):
@@ -1102,6 +1104,7 @@ def test_a_quota_in_a_revision_publishes_no_reply_and_no_handoff_and_the_retry_r
 
 
 def test_after_a_revision_the_spec_goes_back_to_a_reviewer(loop):
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     loop.gh.comments.append({"author": {"login": "owner"}, "body": "<!-- baton-spec-review round=1 by=codex -->\nx"})
     loop.script = [reviser(), {"rc": 75, "status": "quota", "outcome": "", "reply": None, "model": "", "defer": "x"}]
     with pytest.raises(Deferred):

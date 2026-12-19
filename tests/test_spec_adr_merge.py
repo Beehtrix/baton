@@ -113,6 +113,7 @@ def test_verdict_write_failure_after_merge_retries_without_another_merge(loop):
 
 def test_deleting_the_pending_comment_restores_normal_spec_selection(loop):
     # Pending was removed; a prior review remains, so the loop resumes as a revision.
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     loop.gh.comments = [
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-review round=1 by=codex -->\nx"}]
     loop.script = [reviser(), ACCEPT]

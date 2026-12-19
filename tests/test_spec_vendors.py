@@ -178,7 +178,7 @@ def _three_idle_vendors(loop):
 def _claude_authored_owner_body(loop):
     marker = "<!-- baton-author: vendor=claude model=claude-opus-5-5 -->"
     loop.gh.body = f"{marker}\nGoal\n"
-    loop.path("spec-owner-body").write_text(f"{marker}\nGoal\n")
+    loop.path("spec-owner-body").write_text(f"{marker}\nOriginal goal\n")
 
 
 def test_owner_edit_in_later_round_and_between_review_and_revision_avoids_author(loop):
@@ -190,6 +190,7 @@ def test_owner_edit_in_later_round_and_between_review_and_revision_avoids_author
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-review round=1 by=claude -->\nfix", "createdAt": "2026-11-26T10:00:00Z"},
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-reply round=1 by=codex -->\ndone", "createdAt": "2026-11-26T10:02:00Z"},
     ]
+    loop.path("spec-owner-body").write_text("Original goal\n")
     loop.script = [ACCEPT]
     assert loop.run() is True
     # Must avoid both claude (author marker) and codex (last_vendor) -> picks grok!
@@ -202,6 +203,7 @@ def test_owner_edit_in_later_round_and_between_review_and_revision_avoids_author
     loop.gh.comments = [
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-review round=1 by=claude -->\nfix", "createdAt": "2026-11-26T11:00:00Z"},
     ]
+    loop.path("spec-owner-body").write_text("Original goal\n")
     loop.script = [reviser(comment="fixed", body="Updated body\n"), ACCEPT]
     assert loop.run() is True
     replies = loop.gh.posted("<!-- baton-spec-reply round=1")
@@ -223,6 +225,7 @@ def test_unchanged_body_keeps_last_vendor_only_rule(loop):
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-review round=1 by=claude -->\nfix", "createdAt": "2026-11-26T10:00:00Z"},
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-reply round=1 by=codex -->\ndone", "createdAt": "2026-11-26T10:02:00Z"},
     ]
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     loop.script = [ACCEPT]
     assert loop.run() is True
     # Only last_vendor (codex) is avoided; claude is NOT avoided because no owner edit happened since reply.
@@ -350,6 +353,7 @@ class SavedRetry:
 
     def __init__(self, loop, *, review_by="codex", reply_by="claude", reply_model="sonnet", review_model=""):
         self.loop = loop
+        loop.path("spec-owner-body").write_text(loop.gh.body)
         loop.gh.labels = {"needs-triage", "agent-wip"}
         loop.gh.comments = [{"author": {"login": "owner"}, "body": f"<!-- baton-spec-{kind} round=1 by={by} -->\nx"}
                             for kind, by in (("review", review_by), ("reply", reply_by)) if by]

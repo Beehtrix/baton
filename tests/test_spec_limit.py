@@ -344,6 +344,7 @@ def test_the_owner_body_is_in_the_snapshot(advised):
 
 
 def test_adoption_is_not_offered_without_the_owner_body_file(advised, monkeypatch):
+    advised.env["MAX_SPEC_GROWTH"] = "0"  # Isolate the advisor snapshot from the growth guard.
     monkeypatch.setattr(spec.Spec, "keep_owner_body", lambda self, body: None)
     assert adoptable_loop(advised, GRANT).run() is True
     assert "adopt_review_points" not in advised.advice_calls[0] and not adoptions(advised)

@@ -64,6 +64,7 @@ def live_spec(loop, monkeypatch, source):
     monkeypatch.setattr(session, "resolve", resolve_session)
     monkeypatch.setattr(session, "_active", ContextVar("test_session", default=env))
     monkeypatch.setattr(spec.dispatch, "dispatch", dispatch)
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     # Mid-loop rounds: the issue is already claimed (no ready-for-human pause).
     loop.gh.labels = {"needs-triage", "agent-wip"}
     s = spec.Spec(env, spec.telemetry.from_env(env, issue=N), N)
