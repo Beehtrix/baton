@@ -298,6 +298,28 @@ def test_an_interrupted_refusal_is_replayed_once_the_input_reads_again(adv, worl
     assert "One-way door: PR #47 has an open security review point" in comment and "Options: extra_round, handoff." in comment
 
 
+def test_a_replayed_refusal_does_not_post_the_handoff_comment_twice(adv, world, monkeypatch):  # noqa: F811
+    reserved_round_with_a_security_point(adv, world)
+    real_label = handoff.label_ready
+    calls = []
+
+    def interrupted_label(env, kind, number, remove=()):
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real_label(env, kind, number, remove=remove)
+
+    monkeypatch.setattr(handoff, "label_ready", interrupted_label)
+    with pytest.raises(KeyboardInterrupt):
+        stop(adv, world, actions=None)
+    assert len(world.posted) == 1 and len(decisions(adv)) == 1
+    result = stop(adv, world, actions=None)
+    assert result.action == "handoff" and result.handed_off and len(adv.calls) == 1
+    assert len(world.posted) == 1
+    assert "One-way door: PR #47 has an open security review point" in world.posted[0]
+    assert not world.grant_file.exists() and advisor.pending_decisions(adv.env, "pr", 47) == []
+
+
 def test_a_long_question_and_many_matches_keep_the_options_in_the_comment(adv, world):
     adv.replies = [EXTRA]
     settings(adv, one_way_door_paths=("migrations/*",))
