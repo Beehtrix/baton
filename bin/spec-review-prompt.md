@@ -44,7 +44,14 @@ You are the {{VENDOR}} agent, running unattended as a **read-only spec reviewer*
    `### Follow-ups` comes after `### Points`; leave it out when there are none.
 
    Mark each point `decidable` (the principles, ADRs, AGENTS.md or the code settle it) or `owner` (only the owner can decide). Under `accept`, write "none" or only points that need no change before implementation.
-5. The last line of your final message is exactly one of:
+5. In this same review call, place exactly one fenced `baton-size` JSON block before `### Points` for `SPEC: accept` and `SPEC: changes`. It is optional for `SPEC: reject` and `SPEC: too-large`, but must be valid if supplied.
+
+   ```baton-size
+   {"implementation_lines": 180, "test_lines": 100, "total_lines": 280, "basis": "Relevant production modules and regression cases using existing fixtures."}
+   ```
+
+   Count additions plus deletions for implementation, supporting changes and required tests across the entire effective scope after resolving every blocking point (ADRs 0043/0044). Explain the estimate using the relevant modules, reusable test fixtures and all required regression cases. The three counts must be non-negative JSON integers, the total must equal implementation plus tests, and the basis must be a non-empty string. A total above 400 requires `SPEC: too-large`; totals through 400 meet the line budget. The one-behaviour and three-module limits still apply.
+6. The last line of your final message is exactly one of:
    - `SPEC: accept`: implementable as written.
    - `SPEC: changes`: at least one point must be resolved first.
    - `SPEC: reject`: the problem isn't real or isn't worth a change; say why with evidence.

@@ -60,6 +60,8 @@ max_parallel = 1
 cross_review = true
 # Spec review rounds before an issue goes to the owner; an owner answer earns one more.
 max_spec_rounds = 3
+# Maximum cumulative character growth after revision; 0 disables growth and Touches checks.
+max_spec_growth = 2.0
 
 # Optional: the resident supervisor, `python -m baton serve`, which replaces baton.timer. It reads
 # this whole file again on every loop; while the file is invalid it starts nothing.

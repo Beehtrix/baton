@@ -556,3 +556,24 @@ def test_retired_scan_settings_fail_to_load(tmp_path, old, new, message):
     assert text != TEXT
     with pytest.raises(config.ConfigError, match=message):
         config.load(write(tmp_path, text), home=tmp_path / 'missing')
+
+
+@pytest.mark.parametrize("value, expected", [(None, 2.0), ("0", 0), ("0.5", 0.5),
+                                             ("-1", None), ("nan", None), ("inf", None),
+                                             ("true", None), ('"2"', None)])
+def test_spec_growth_config(tmp_path, value, expected):
+    text = re.sub(r"^max_spec_growth = .*\n", "", TEXT, flags=re.M)
+    if value is not None:
+        text = text.replace("max_spec_rounds = 3", f"max_spec_rounds = 3\nmax_spec_growth = {value}")
+    path = write(tmp_path, text)
+    if value is not None and expected is None:
+        with pytest.raises(config.ConfigError, match="scheduling.max_spec_growth"):
+            config.load(path, home=tmp_path)
+    else:
+        assert config.load(path, home=tmp_path).scheduling.max_spec_growth == expected
+
+
+def test_other_float_fields_still_require_positive_values(tmp_path):
+    path = write(tmp_path, TEXT.replace("budget_dev = 10", "budget_dev = 0"))
+    with pytest.raises(config.ConfigError, match="budget_dev: expected a positive finite number"):
+        config.load(path, home=tmp_path)

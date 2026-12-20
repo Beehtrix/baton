@@ -8,10 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from test_spec import sized
+
 from baton import advisor, agents, dev, dispatch, intake, review, spec, tick, tiers, vendors
 from baton.common import Run
 from baton.config import Advisor, TIERED_ROUTES
-from conftest import sh
+from conftest import deepseek_envelope, deepseek_requests, sh
+from test_advisor import REAL_CALL
 from test_tick import ctx, devrun, env  # noqa: F401
 
 REAL_VERDICT_PLAN = spec.verdict_plan   # the devrun fixture stubs it
@@ -90,7 +93,7 @@ def routed_intake(intake_run, monkeypatch):
             outcome = "SPEC: accept" if state.accept else "SPEC: reject"
         else:
             outcome = "RESULT: ready"
-        return Run(rc=0, model=request.model, outcome=outcome, reply=f"Reviewed.\n{outcome}")
+        return Run(rc=0, model=request.model, outcome=outcome, reply=sized(f"Reviewed.\n{outcome}") if state.accept and request.role == "spec_review" else f"Reviewed.\n{outcome}")
 
     for vendor in ("claude", "codex"):
         monkeypatch.setattr(agents.ADAPTERS[vendor], "run", run)
@@ -641,3 +644,74 @@ def test_live_a_failing_record_write_still_runs_the_step_on_the_saved_profile(ro
     routed_intake.requests.clear()
     routed_intake.go()
     assert tiers.stored(routed_intake.session, "300")["dev"]["tier"] == "heavy" and not routed_intake.sent
+
+
+HTTP_USAGE = {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+
+
+def envelope(content, finish="stop"):
+    return deepseek_envelope(content, HTTP_USAGE, finish)
+
+
+def intake_requests(sent):
+    return [request for request in sent if '"record_profile"' in request["messages"][1]["content"].splitlines()[0]]
+
+
+HANDOFF_ENVELOPE = envelope(json.dumps({"action": "handoff", "reason": "r", "evidence": []}))
+
+
+@pytest.fixture
+def http_intake(routed_intake, monkeypatch):
+    monkeypatch.setattr(advisor, "call_deepseek", REAL_CALL)
+    routed_intake.tier_mode, routed_intake.accept = "live", True
+    return routed_intake
+
+
+def test_http_valid_intake_has_a_valid_json_prompt_example(http_intake, monkeypatch):
+    state = http_intake
+    sent = deepseek_requests(monkeypatch, [envelope(json.dumps(profile_reply(risk="high")))] * 2 + [HANDOFF_ENVELOPE], envelopes=True)
+    state.go()
+    assert len(intake_requests(sent)) == 2
+    for request, record in zip(intake_requests(sent), state.records(), strict=True):
+        assert request["response_format"] == {"type": "json_object"}
+        example = request["messages"][0]["content"].split("Answer with one JSON object only:\n")[1]
+        sample, _ = json.JSONDecoder().raw_decode(example)
+        assert set(sample["profile"]["tiers"]) == set(TIERED_ROUTES)
+        assert record["failure"] == "" and record["usage"] == HTTP_USAGE
+        assert record["profile"]["tiers"]["review"]["tier"] == "standard"
+    assert len(state.posted()) == 2
+    assert requested(state, "spec_review") == [("opus", "medium")]
+    assert requested(state, "dev") == [("gpt-6.2-sol", "low")]
+
+
+@pytest.mark.parametrize("reply, failure", [
+    (envelope('{"private response text": 1 "x": 2}'), "malformed reply: JSONDecodeError (finish_reason=stop)"),
+    (envelope('{"private response text":', "length"), "truncated reply (finish_reason=length)"),
+    (envelope(json.dumps(profile_reply()), "private response text"), "incomplete reply (finish_reason=unknown)"),
+    (envelope(json.dumps(broken(lambda p: p["size"].update(value="private response text")))),
+     "malformed reply: profile schema validation: profile size: value outside its enum"),
+], ids=["malformed", "truncated", "unknown-finish", "schema"])
+@pytest.mark.parametrize("prior", [False, True], ids=["no-profile", "pickup-profile"])
+def test_http_intake_failure_keeps_the_rule_or_pickup(http_intake, monkeypatch, reply, failure, prior):
+    state = http_intake
+    pickup = envelope(json.dumps(profile_reply(tier="heavy"))) if prior else reply
+    sent = deepseek_requests(monkeypatch, [pickup, reply, HANDOFF_ENVELOPE, HANDOFF_ENVELOPE], envelopes=True)
+    state.go()
+    first, accept = state.records()
+    assert [first["stage"], accept["stage"]] == ["pickup", "accept"]
+    for record in (accept,) if prior else (first, accept):
+        assert record["failure"] == failure and record["executed"] == "standard_tier"
+        assert record["usage"] == HTTP_USAGE and "profile" not in record
+        assert "private response text" not in json.dumps(record)
+    assert len(intake_requests(sent)) == 2 and len(state.posted()) == int(prior)
+    assert requested(state, "spec_review") == [("opus", "high" if prior else "medium")]
+    assert requested(state, "dev") == [("gpt-6.2-sol", "high" if prior else "medium")]
+    if prior:
+        stored = tiers.stored(state.session, "300")
+        assert stored["dev"]["tier"] == "heavy"
+        tiers.path(state.session, "300").unlink()
+        state.requests.clear()
+        state.go()
+        assert tiers.stored(state.session, "300") == stored
+        assert requested(state, "dev") == [("gpt-6.2-sol", "high")]
+        assert len(intake_requests(sent)) == 2 and len(state.posted()) == 1

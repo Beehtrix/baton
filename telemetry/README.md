@@ -14,6 +14,7 @@ stay on the host.
 | `config.alloy` | The collector's entry point. Everything deployment-specific comes from the environment (`telemetry.env.example`). |
 | `codex.alloy` | Codex's native OTLP/HTTP, received on a loopback address the caller supplies. |
 | `claude.alloy` | Claude Code's native OTLP metrics, on `127.0.0.1:4320`. |
+| `grok.alloy` | Grok's native OTLP token metrics, on `127.0.0.1:4321`. |
 | `runner.alloy` | The runner's own summaries, task events and run spans, on `127.0.0.1:4319`. |
 | `grafana/dashboard.json` | The dashboard. Its host and data sources are variables. |
 
@@ -35,8 +36,9 @@ The collector needs Alloy's experimental stability flag
 as a user service of the runner's account, beside the runner. It runs
 whether or not the runner's timer is on.
 
-- **Listeners:** OTLP listens on `127.0.0.1:4318`. Alloy's management
-  endpoint listens on `127.0.0.1:12346`.
+- **Listeners:** Codex OTLP on `127.0.0.1:4318`, the runner on
+  `127.0.0.1:4319`, Claude metrics on `127.0.0.1:4320`, Grok metrics on
+  `127.0.0.1:4321`. Alloy's management endpoint listens on `127.0.0.1:12346`.
 - **Self metrics:** Alloy's own metrics go out every 30 seconds with
   `job=baton-alloy` and `instance=<BATON_TELEMETRY_HOST>`.
 - **Collector down:** alert on stale or absent series. A collector whose
@@ -356,6 +358,70 @@ and only for an instrumented run (`Telemetry.child_env` in `baton/hooks.py`):
   subscription it is a ratio, not a bill.
 - **Logs and traces** stay off until their content gets the review Codex's got.
 
+## Grok metrics
+
+`baton.dispatch` sets Grok's exporter variables on the CLI child only, and
+only for an instrumented run (`Telemetry.child_env` in `baton/hooks.py`).
+`grok_cli.run` passes `Request.env` through and then forces the GitHub
+restrictions, so a secret override cannot restore `GH_TOKEN`. A launch with
+telemetry off, and a Grok process started outside Baton, does not set these:
+
+- `GROK_EXTERNAL_OTEL=1` (required; the exporter stays off without it);
+- `OTEL_METRICS_EXPORTER=otlp`, logs and traces `none`;
+- `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf`;
+- `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:4321/v1/metrics`;
+- `OTEL_METRIC_EXPORT_INTERVAL=1000` (1 s);
+- `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`;
+- `OTEL_METRICS_INCLUDE_SESSION_ID=0`, because each delta is an independent increment.
+
+The [Grok external OpenTelemetry guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/24-monitoring-usage.md) documents delta as the default temporality and an explicit preference setting. On SER8, Grok 1.0.116 (`d45bc0d81417`) exported monotonic delta token sums in two overlapping authenticated one-turn runs, using a temporary loopback receiver with no remote forwarding. Both producers were distinct.
+
+- **Series kept:** `grok_code.token.usage` only. Prometheus names it
+  `grok_code_token_usage_total`. Other `grok_code.*` series are dropped.
+- **Labels kept:** datapoint `type` and `model`, plus resource
+  `service.name=grok-cli`, `host.name=<BATON_TELEMETRY_HOST>`, `agent=grok`.
+  The Prometheus exporter also sets `job` from `service.name`.
+  `type` is `input`, `output`, `cache_read`, `reasoning` or `cache_creation`.
+  `model` is the allowlist `grok-4.7` or `grok-4.6-build`. A name that only
+  matches a family pattern, such as `grok-CustomerAccount123`, is dropped.
+  Session, user, organization, team, deployment and account attributes,
+  scope metadata, descriptions, units and exemplars are removed.
+- **Category semantics,** from the exporter source and the SER8 fixture:
+  both runs exported 19,097 `input` and 10,112 `cache_read`; their final
+  result reported 8,985 uncached input and 10,112 cache-read tokens. Native
+  `output` matched final result output (24 and 30), and native `reasoning`
+  was 23 and 29 respectively. The zero cache-write category was omitted.
+  These counts establish the following mapping:
+  - `input` is `prompt_tokens`, the full prompt: uncached input, cache reads
+    and cache writes
+    (`TokenUsage` in `xai-grok-sampling-types` `conversation.rs`).
+  - `cache_read` is the cache-hit subset of that prompt. Consumption
+    subtracts it. A missing `cache_read` sample means zero when `input` or
+    `output` is present, because the exporter omits zero counts.
+  - `cache_creation` is the cache-write subset, already inside `input`. It
+    stays its own series and is not added again.
+  - `output` is `completion_tokens`, which includes reasoning
+    (`upload/trace.rs`: output tokens include reasoning). `reasoning` is that
+    subset and is not added on top of `output`.
+  - Consumption is `(input - cache_read) + output`. Summing the category
+    series double-counts.
+- **One collector counter per model and type.** The receiver accepts only
+  monotonic delta sums. Cumulative and unspecified temporality, gauges,
+  histograms and unknown labels are discarded before aggregation. All valid
+  deltas contribute once per delivery, including repeated deltas. Identity is
+  removed before any stateful component; distinct producers need no counter
+  tracking. A common timestamp is used before a single 100 ms bounded batch;
+  the normalized resource/scope/metric groups are compacted, summed, and
+  then stamped with the collector clock. Delayed or overlapping
+  producer timestamps do not affect the counter.
+- **State limits.** Two reviewed models and five categories admit at most ten
+  streams per collector, and `max_streams = 10` enforces that bound. Idle
+  streams expire after 24 h. A collector restart resets the host counter;
+  Prometheus `rate()` handles counter resets. No per-producer state is kept.
+- **Deployment check.** On the runner host, confirm the authenticated Grok
+  binary's kind, temporality, labels and category semantics against
+  this section, with captures kept local. See the issue's before-release note.
+
 ## Dashboard
 
 `grafana/dashboard.json` takes its host and its Prometheus, Loki and Tempo data
@@ -367,6 +433,19 @@ balances by provider precede Current executions. Agent activity shows whether an
 overlapped each bucket; Agent busy fraction shows how much of the bucket was busy. Activity and current executions ignore the Agent and Role
 filters so a filter cannot hide an active agent. Introductory operational notes live in
 the dashboard JSON description rather than a visible text panel.
+
+**Tokens:** `Tokens · last hour`, `Tokens · 24h` and `Tokens · 7d` stay on the
+ledger (`baton_tokens_total`) for every vendor, including Grok, so a window that
+crosses the native rollout still has history. `Token rate by vendor` uses native
+Grok consumption and ledger counters for other vendors. `Token rate by type` does
+the same and keeps the Agent filter. Neither adds Grok's ledger series next to
+native Grok. Native consumption is `(input - cache_read) + output`; the category
+series overlap, so they are not a sum. Native input or output has to be
+present. Reasoning-only or cache-read-only samples are a gap: the vendor chart
+shows `native unavailable`, and a type chart whose Agent filter includes Grok
+becomes unavailable instead of a partial total. `Grok token rate by
+model` is that consumption per model. `Grok token rate by type` shows the
+categories, with cache reads on the right axis.
 
 `baton_retrospective_running` samples the independent worker's default
 `STATE/retrospectives/worker.lock`: 1 while checking completed tasks or analyzing one,

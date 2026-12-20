@@ -298,7 +298,8 @@ def test_an_interrupted_refusal_is_replayed_once_the_input_reads_again(adv, worl
     assert "One-way door: PR #47 has an open security review point" in comment and "Options: extra_round, handoff." in comment
 
 
-def test_a_replayed_refusal_does_not_post_the_handoff_comment_twice(adv, world, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("login", ["owner", "baton[bot]", "app/baton", "someone"])
+def test_a_replayed_refusal_does_not_post_the_handoff_comment_twice(adv, world, monkeypatch, login):  # noqa: F811
     reserved_round_with_a_security_point(adv, world)
     real_label = handoff.label_ready
     calls = []
@@ -313,9 +314,11 @@ def test_a_replayed_refusal_does_not_post_the_handoff_comment_twice(adv, world, 
     with pytest.raises(KeyboardInterrupt):
         stop(adv, world, actions=None)
     assert len(world.posted) == 1 and len(decisions(adv)) == 1
+    monkeypatch.setattr(handoff, "bot_login_of", lambda env: "baton[bot]")
+    world.comments["47"][-1]["user"]["login"] = login
     result = stop(adv, world, actions=None)
     assert result.action == "handoff" and result.handed_off and len(adv.calls) == 1
-    assert len(world.posted) == 1
+    assert len(world.posted) == (2 if login == "someone" else 1)
     assert "One-way door: PR #47 has an open security review point" in world.posted[0]
     assert not world.grant_file.exists() and advisor.pending_decisions(adv.env, "pr", 47) == []
 

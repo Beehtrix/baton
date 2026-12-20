@@ -122,7 +122,13 @@ def run_env(role, run):
 
 
 def telemetry_env(role, run):
-    return {}
+    # Native delta metrics only, on the loopback collector. No per-session identity is needed (#1144).
+    return {"GROK_EXTERNAL_OTEL": "1", "OTEL_METRICS_EXPORTER": "otlp",
+            "OTEL_LOGS_EXPORTER": "none", "OTEL_TRACES_EXPORTER": "none",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "delta",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:4321/v1/metrics",
+            "OTEL_METRICS_INCLUDE_SESSION_ID": "0", "OTEL_METRIC_EXPORT_INTERVAL": "1000"}
 
 
 def end_line_identity(model):
@@ -374,8 +380,9 @@ def _invocation(req):
 
 
 def run(req):
-    env = child_env(GH_TOKEN="no-github-for-grok", GITHUB_TOKEN="", GIT_SSH_COMMAND="/bin/false",
-                    GIT_TERMINAL_PROMPT="0")
+    # GitHub restrictions win over Request.env, including secret overrides (#1144).
+    env = child_env(**{**req.env, "GH_TOKEN": "no-github-for-grok", "GITHUB_TOKEN": "",
+                       "GIT_SSH_COMMAND": "/bin/false", "GIT_TERMINAL_PROMPT": "0"})
     with _invocation(req) as (command, cwd):
         rc = run_cli(command, req.log, req.minutes, env, cwd=cwd)
     text = read(req.log)

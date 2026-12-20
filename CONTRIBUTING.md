@@ -93,7 +93,10 @@ for example `uv run --frozen pytest -n 0 --pdb tests/test_review.py`.
 The real telemetry integration tests look for Alloy in `ALLOY_BIN`, then `alloy`, then
 `grafana-alloy` on PATH. Without one they skip locally but fail when `CI` is set; CI installs
 pinned Alloy 1.20.1. They use ephemeral loopback listeners and need permission to start
-Alloy and bind local ports. Other offline checks need no vendor subscription or live credentials.
+Alloy and bind local ports. The Grok remote-write tests also need libsnappy, and dashboard
+expression tests need `promtool` (from Prometheus). These checks skip locally when their
+respective tools are absent and fail in CI. On macOS, `brew install snappy prometheus`
+provides them. Other offline checks need no vendor subscription or live credentials.
 
 Agent files (descriptions, replies, drafts) live in each repository's scratch directory under the
 state directory ([README](README.md#agent-scratch-files)); take the path from `baton/scratch.py`

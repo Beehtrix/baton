@@ -387,6 +387,7 @@ def test_tick_run_counts_comment_reads_across_both_delays(ctx, monkeypatch, forc
     monkeypatch.setattr(handoff, "clock", lambda: clock["now"])
     issues(ctx, ready=[issue(12)])
     views, workers = [], []
+    Path(ctx.env["STATE"], "spec-owner-body-12").write_text("Recovered body")
     ctx.gh.answers["pr list"] = lambda args: "" if "--jq" in args else []
 
     def issue_view(args):

@@ -15,6 +15,7 @@ from baton import merge, session, spec
 from baton.common import Deferred
 from conftest import sh
 from test_spec import (  # noqa: F401  (fixtures)
+    sized,
     ACCEPT, CHANGES, N, PENDING, REAL_CI_GREEN, REVISED, VERDICT_BODY, _spec_clock, advice, advised, denied_failure,
     is_update, loop, reviser,
 )
@@ -102,7 +103,7 @@ def test_the_advisor_grants_one_more_spec_round_that_ends_in_accept(advised):
 
 @pytest.mark.parametrize("reason, evidence", [(None, []), ("one wording point left", "§¶")])
 def test_malformed_advice_hands_off_at_the_spec_limit(advised, reason, evidence):
-    changes = {**CHANGES, "reply": "### Points\n1. [decidable] Explain § and ¶.\nSPEC: changes"}
+    changes = {**CHANGES, "reply": sized("### Points\n1. [decidable] Explain § and ¶.\nSPEC: changes")}
     advised.script = [changes, reviser(), changes, reviser(), changes, reviser(), ACCEPT]
     advised.gh.labels.discard("ready-for-human")
     advised.advice = [{"action": "extra_round", "reason": reason, "evidence": evidence}]
@@ -209,9 +210,9 @@ def test_a_restart_after_spec_grants_does_not_add_them_to_a_new_ceiling(allowed,
 
 def test_an_oversized_early_spec_review_cannot_push_the_latest_points_out(allowed):
     allowed.allow(3, snapshot_chars=4000)
-    first = {**CHANGES, "reply": "### Points\n1. [decidable] first\n" + "x" * 30000 + "\nSPEC: changes"}
-    previous = {**CHANGES, "reply": "### Points\n1. [decidable] PREVIOUS-POINT\nSPEC: changes"}
-    current = {**CHANGES, "reply": "### Points\n1. [decidable] CURRENT-POINT\nSPEC: changes"}
+    first = {**CHANGES, "reply": sized("### Points\n1. [decidable] first\n" + "x" * 30000 + "\nSPEC: changes")}
+    previous = {**CHANGES, "reply": sized("### Points\n1. [decidable] PREVIOUS-POINT\nSPEC: changes")}
+    current = {**CHANGES, "reply": sized("### Points\n1. [decidable] CURRENT-POINT\nSPEC: changes")}
     allowed.script = [first, reviser(), CHANGES, reviser(), previous, reviser(), current]
     allowed.advice = [GRANT, {"action": "handoff", "reason": "needs the owner", "evidence": []}]
     assert allowed.run() is False
@@ -225,7 +226,7 @@ def test_an_oversized_early_spec_review_cannot_push_the_latest_points_out(allowe
 
 # --- the advisor adopts decidable points at the spec limit (ADR 0018, #446) ----------------------
 
-POINTS = {**CHANGES, "reply": "### Points\n1. [decidable] fix the step wording\nSPEC: changes"}
+POINTS = {**CHANGES, "reply": sized("### Points\n1. [decidable] fix the step wording\nSPEC: changes")}
 ADOPT = {"action": "adopt_review_points", "reason": "wording only", "evidence": []}
 
 
@@ -269,7 +270,7 @@ def test_the_advisor_adopts_decidable_points_and_one_revision_and_review_follow(
 
 
 def test_adoption_is_not_offered_when_a_point_is_for_the_owner(advised):
-    owner = {**CHANGES, "reply": "### Points\n1. [decidable] fix\n2. [owner] pick a price\nSPEC: changes"}
+    owner = {**CHANGES, "reply": sized("### Points\n1. [decidable] fix\n2. [owner] pick a price\nSPEC: changes")}
     advised.advice = [GRANT]
     advised.script = [owner, reviser(), owner, reviser(), owner, reviser(), ACCEPT]
     assert advised.run() is True
@@ -277,7 +278,7 @@ def test_adoption_is_not_offered_when_a_point_is_for_the_owner(advised):
 
 
 def test_adoption_is_not_offered_for_an_unparseable_points_block(advised):
-    unparseable = {**CHANGES, "reply": "### Points\n1. [decidable] fix the step\nprose that is not a point\nSPEC: changes"}
+    unparseable = {**CHANGES, "reply": sized("### Points\n1. [decidable] fix the step\nprose that is not a point\nSPEC: changes")}
     assert adoptable_loop(advised, GRANT, unparseable).run() is True
     assert "adopt_review_points" not in advised.advice_calls[0] and not adoptions(advised)
 
@@ -290,14 +291,14 @@ def test_adoption_is_not_offered_when_the_owner_body_is_cut(advised):
 
 def test_adoption_is_not_offered_when_the_binding_reply_was_cut_at_the_cap(advised, monkeypatch):
     monkeypatch.setattr(spec, "REPLY_CAP", 200)
-    long = {**POINTS, "reply": "### Points\n1. [decidable] " + "y" * 400 + "\nSPEC: changes"}
+    long = {**POINTS, "reply": sized("### Points\n1. [decidable] " + "y" * 400 + "\nSPEC: changes")}
     assert adoptable_loop(advised, GRANT, long).run() is True
     assert "adopt_review_points" not in advised.advice_calls[0] and not adoptions(advised)
 
 
 def test_a_current_review_longer_than_a_quarter_of_the_snapshot_is_still_adopted_in_full(allowed):
     allowed.allow(3, snapshot_chars=24000)
-    long = {**POINTS, "reply": "### Points\n1. [decidable] LONG-START " + "y" * 7000 + " LONG-END\nSPEC: changes"}
+    long = {**POINTS, "reply": sized("### Points\n1. [decidable] LONG-START " + "y" * 7000 + " LONG-END\nSPEC: changes")}
     allowed.script = [POINTS, reviser(), POINTS, reviser(), long, reviser(), ACCEPT]
     allowed.advice = [ADOPT]
     assert allowed.run() is True
@@ -343,20 +344,21 @@ def test_the_owner_body_is_in_the_snapshot(advised):
 
 
 def test_adoption_is_not_offered_without_the_owner_body_file(advised, monkeypatch):
+    advised.env["MAX_SPEC_GROWTH"] = "0"  # Isolate the advisor snapshot from the growth guard.
     monkeypatch.setattr(spec.Spec, "keep_owner_body", lambda self, body: None)
     assert adoptable_loop(advised, GRANT).run() is True
     assert "adopt_review_points" not in advised.advice_calls[0] and not adoptions(advised)
 
 
 def test_only_older_rounds_are_dropped_to_fit_the_snapshot(allowed):
-    allowed.allow(3, snapshot_chars=8700)
-    first = {**POINTS, "reply": "### Points\n1. [decidable] FIRST-ROUND " + "z" * 1400 + "\nSPEC: changes"}
+    allowed.allow(3, snapshot_chars=9200)
+    first = {**POINTS, "reply": sized("### Points\n1. [decidable] FIRST-ROUND " + "z" * 1400 + "\nSPEC: changes")}
     allowed.script = [first, reviser(), POINTS, reviser(), POINTS, reviser(), ACCEPT]
     allowed.advice = [ADOPT]
     allowed.gh.body = "Goal\n" + "w" * 2800 + "\n"
     assert allowed.run() is True
     [snapshot] = allowed.advice_calls
-    assert len(snapshot) <= 8700 and "adopt_review_points" in snapshot
+    assert len(snapshot) <= 9200 and "adopt_review_points" in snapshot
     assert "Goal\n" + "w" * 2800 in snapshot and '<round-review round="3">' in snapshot
     assert ('<round-review round="1">' not in snapshot) and len(adoptions(allowed)) == 1
 

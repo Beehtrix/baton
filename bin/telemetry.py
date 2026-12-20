@@ -307,7 +307,7 @@ REASONS = ('none', 'run_restore_failed',
            'reviewer_unavailable', 'screenshot_reviewer_unavailable', 'reviewer_role_denied',
            'screenshot_reviewer_role_denied', 'review_independence_denied', 'screenshot_independence_denied',
            'spec_reviewer_model_unverified', 'spec_reviser_model_unverified',
-           'auto_merge_off', 'owner_review_paths', 'manual_checks', 'spec_rejected', 'spec_too_large', 'spec_adr_closed',
+           'auto_merge_off', 'owner_review_paths', 'manual_checks', 'spec_rejected', 'spec_too_large', 'spec_growth', 'spec_adr_closed',
            'spec_adr_head_moved', 'fix_needs_info', 'dev_blocked', 'dev_too_large', 'spec_questions',
            'pr_opening_unreconciled', 'closing_check_handoff')
 CI_RESULTS = ('pass', 'failure', 'no_checks', 'pending', 'timeout', 'cancelled', 'infra_error', 'unknown')

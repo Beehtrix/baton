@@ -144,6 +144,7 @@ def _posted(kind, vendor, model, round=1):
 @pytest.mark.parametrize("model", ["", " model=model-r"])
 def test_the_reviser_and_the_next_reviewer_are_chosen_the_same_from_either_header(loop, model):
     """A round-1 review by codex makes claude revise; the reply by claude then makes codex review again."""
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     loop.gh.comments += [_posted("review", "codex", model)]
     loop.script = [reviser(), ACCEPT]
     loop.run()

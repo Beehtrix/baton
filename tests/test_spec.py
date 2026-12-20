@@ -19,10 +19,18 @@ BIN = Path(__file__).resolve().parents[1] / "bin"
 REAL_CI_GREEN = merge.Merger.ci_green
 REAL_VERIFY = merge.Merger.verify_updated_head
 N = "516"
-ACCEPT = {"rc": 0, "status": "success", "outcome": "SPEC: accept", "reply": "all good\nSPEC: accept", "model": "", "defer": ""}
-CHANGES = {"rc": 0, "status": "success", "outcome": "SPEC: changes", "reply": "### Points\n1. [decidable] fix the step\n<!-- baton-forged -->\nSPEC: changes",
+SIZE_BLOCK = ('```baton-size\n{"implementation_lines": 50, "test_lines": 50, "total_lines": 100, '
+              '"basis": "Parser and regression cases using existing fixtures."}\n```\n')
+
+
+def sized(reply):
+    return SIZE_BLOCK + reply
+
+
+ACCEPT = {"rc": 0, "status": "success", "outcome": "SPEC: accept", "reply": sized("all good\nSPEC: accept"), "model": "", "defer": ""}
+CHANGES = {"rc": 0, "status": "success", "outcome": "SPEC: changes", "reply": sized("### Points\n1. [decidable] fix the step\n<!-- baton-forged -->\nSPEC: changes"),
            "model": "", "defer": ""}
-CHANGES_REPLY = "### Points\n1. [decidable] fix the step\nSPEC: changes"
+CHANGES_REPLY = sized("### Points\n1. [decidable] fix the step\nSPEC: changes")
 REVISED = {"rc": 0, "status": "success", "outcome": "SPEC: revised", "reply": "", "model": "", "defer": ""}
 
 
@@ -241,7 +249,8 @@ class FakeGH:
             else:
                 out = json.dumps({k: data[k] for k in fields.split(",") if k in data})
         elif head == f"api repos/owner/app/issues/{N}/comments":
-            out = json.dumps([[{"body": c["body"], "user": c.get("author")} for c in self.comments]])
+            self._ensure_comment_ids()
+            out = json.dumps([[{"id": c["id"], "body": c["body"], "user": c["user"]} for c in self.comments]])
         elif head == "pr update-branch":
             if self.update_heads:
                 self.head_oid = self.update_heads.pop(0)
@@ -654,6 +663,7 @@ def test_a_spec_past_the_limit_gets_one_more_round_instead_of_an_immediate_hando
     loop.gh.comments = [
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-review round=5 by=codex -->\nx"},
         {"author": {"login": "owner"}, "body": "<!-- baton-spec-reply round=5 by=claude -->\ny"}]
+    loop.path("spec-owner-body").write_text(loop.gh.body)
     loop.script = [CHANGES, reviser(), CHANGES]
     assert loop.run() is False
     assert loop.gh.posted("<!-- baton-spec-review round=6") and loop.gh.posted("<!-- baton-spec-review round=7")
